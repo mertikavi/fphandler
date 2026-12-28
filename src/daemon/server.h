@@ -1,0 +1,32 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+#ifndef FPHANDLER_DAEMON_SERVER_H
+#define FPHANDLER_DAEMON_SERVER_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "hal/gx51_image.h"
+
+/* Sensor access, replaceable in tests. capture returns 0 ok, 1 timeout or
+ * cancelled, <0 error. */
+typedef struct {
+    void *(*open)(void);
+    int (*capture)(void *s, uint32_t timeout_ms, volatile bool *cancel,
+                   uint8_t gray[GX51_IMG_PIXELS]);
+    void (*wait_lift)(void *s, uint32_t timeout_ms);
+    void (*close)(void *s);
+    bool (*hid_type)(const uint8_t *pairs, size_t key_count, bool wake_shift);
+    bool (*hid_blink)(uint32_t pattern);
+} fp_sensor_ops_t;
+
+typedef struct {
+    const char *socket_path;
+    const char *store_dir;   /* NULL = default */
+    fp_sensor_ops_t sensor;
+    volatile bool *stop;
+} fp_server_config_t;
+
+/* Serve until *stop. Returns 0 on clean stop, -1 if the socket can't be set up. */
+int fp_server_run(const fp_server_config_t *cfg);
+
+#endif

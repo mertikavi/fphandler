@@ -1,0 +1,387 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+#include "daemon/server.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/ucred.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include "ipc/fp_ipc.h"
+#include "matcher/sigfm.h"
+#include "storage/template_store.h"
+
+#include <openssl/crypto.h>
+
+#define MAX_TIMEOUT_MS     30000u
+#define TRIES_PER_CALL     1
+#define LOCKOUT_FAILURES   5
+#define LOCKOUT_MS         (60u * 1000u)
+#define HID_TOKEN_VALID_MS 5000u
+
+/* Requests are handled one at a time on the accept thread, so no locking. The
+ * lockout is global: one sensor, and usernames must not multiply attempts. */
+static struct {
+    int failures;
+    uint64_t locked_until;
+    uint64_t verified_until;
+    uid_t verified_uid;
+} g_guard;
+
+typedef struct {
+    int fd;
+    volatile bool *stop;
+    volatile bool cancel;
+    volatile bool done;
+} watcher_t;
+
+/* Cancels the capture if the client hangs up or the daemon is stopping. */
+static void *watch_client(void *arg) {
+    watcher_t *w = arg;
+    while (!w->done) {
+        struct pollfd p = { .fd = w->fd, .events = POLLIN };
+        char c;
+        if (*w->stop ||
+            (poll(&p, 1, 100) > 0 && recv(w->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) <= 0)) {
+            w->cancel = true;
+            break;
+        }
+        if (p.revents) usleep(100000); /* unexpected extra bytes: don't spin */
+    }
+    return NULL;
+}
+
+static bool get_peer_uid(int fd, uid_t *uid_out) {
+    struct xucred cr;
+    socklen_t len = sizeof(cr);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &cr, &len) != 0 ||
+        cr.cr_version != XUCRED_VERSION) {
+        return false;
+    }
+    *uid_out = cr.cr_uid;
+    return true;
+}
+
+static bool peer_may_act_for(int fd, const char *user) {
+    uid_t uid = 0;
+    if (!get_peer_uid(fd, &uid)) return false;
+    if (uid == 0) return true;
+    struct passwd *pw = getpwnam(user);
+    return pw && pw->pw_uid == uid;
+}
+
+static fp_status_t verify(const fp_server_config_t *cfg, const char *user,
+                          uint32_t timeout_ms, volatile bool *cancel, char finger[64]) {
+    uint64_t start = fp_now_ms();
+    uint64_t deadline = start + (timeout_ms > MAX_TIMEOUT_MS ? MAX_TIMEOUT_MS : timeout_ms);
+    if (start < g_guard.locked_until) return FP_LOCKED_OUT;
+
+    char names[1][64];
+    if (fp_store_list(cfg->store_dir, user, names, 1) == 0) return FP_NOT_ENROLLED;
+
+    void *s = cfg->sensor.open();
+    if (!s) {
+        fprintf(stderr, "fphandlerd: sensor open failed for user=%s\n", user);
+        fflush(stderr);
+        return FP_ERROR;
+    }
+
+    fp_status_t st = FP_NO_MATCH;
+    for (int attempt = 0; attempt < TRIES_PER_CALL; attempt++) {
+        uint64_t now = fp_now_ms();
+        if (now >= deadline) {
+            st = FP_TIMEOUT;
+            break;
+        }
+        uint8_t gray[GX51_IMG_PIXELS];
+        int rc = cfg->sensor.capture(s, (uint32_t)(deadline - now), cancel, gray);
+        if (rc != 0 || *cancel) {
+            st = rc < 0 ? FP_ERROR : FP_TIMEOUT;
+            fprintf(stderr, "fphandlerd: capture user=%s rc=%d cancel=%d -> status=%d\n",
+                    user, rc, (int)*cancel, (int)st);
+            fflush(stderr);
+            break;
+        }
+
+        SigfmImgInfo *probe = sigfm_extract(gray, (int)GX51_IMG_WIDTH, (int)GX51_IMG_HEIGHT);
+        int probe_kps = probe ? sigfm_keypoints_count(probe) : 0;
+        fp_match_metrics_t m = {0};
+        bool ok = probe && fp_store_verify_probe_ex(cfg->store_dir, user, probe,
+                                                    FP_MATCH_THRESHOLD, finger, &m);
+        if (probe) sigfm_free_info(probe);
+        memset(gray, 0, sizeof(gray));
+
+        fprintf(stderr, "fphandlerd: verify user=%s attempt=%d/%d result=%s finger=%s "
+                        "kps=%d inliers=%d zncc=%.3f overlap=%d agree=%.1f%%\n",
+                user, attempt + 1, TRIES_PER_CALL, ok ? "MATCH" : "NO_MATCH",
+                ok ? finger : "-", probe_kps, m.inliers, m.zncc_milli / 1000.0,
+                m.overlap, m.agree_permille / 10.0);
+        fflush(stderr);
+
+        if (ok) {
+            g_guard.failures = 0;
+            st = FP_OK;
+            break;
+        }
+        finger[0] = '\0';
+        st = FP_NO_MATCH;
+        if (++g_guard.failures >= LOCKOUT_FAILURES) {
+            g_guard.failures = 0;
+            g_guard.locked_until = fp_now_ms() + LOCKOUT_MS;
+            st = FP_LOCKED_OUT;
+            break;
+        }
+        if (attempt + 1 < TRIES_PER_CALL) cfg->sensor.wait_lift(s, 2000);
+    }
+    cfg->sensor.close(s);
+    return st;
+}
+
+static bool send_stream_msg(int fd, fp_status_t st, const char *detail) {
+    fp_response_t msg = { .magic = FP_IPC_MAGIC, .status = (uint32_t)st };
+    if (detail) strlcpy(msg.finger, detail, sizeof(msg.finger));
+    return fp_write_full(fd, &msg, sizeof(msg));
+}
+
+static bool valid_finger_arg(const char *s) {
+    if (!s || !*s || strlen(s) >= 60) return false;
+    for (const char *p = s; *p; p++) {
+        char c = *p;
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static fp_status_t enroll_stream(const fp_server_config_t *cfg, int fd,
+                                 const char *user, const char *finger,
+                                 uint32_t target_views, volatile bool *cancel) {
+    if (!valid_finger_arg(finger)) return FP_ERROR;
+    if (target_views == 0) target_views = 10;
+    if (target_views < 3) target_views = 3;
+    if (target_views > FP_MAX_VIEWS_PER_PRINT) target_views = FP_MAX_VIEWS_PER_PRINT;
+
+    void *s = cfg->sensor.open();
+    if (!s) {
+        fprintf(stderr, "fphandlerd: enroll sensor open failed for user=%s\n", user);
+        fflush(stderr);
+        return FP_ERROR;
+    }
+
+    fp_template_t tpl;
+    memset(&tpl, 0, sizeof(tpl));
+    strlcpy(tpl.name, finger, sizeof(tpl.name));
+
+    fp_status_t final_st = FP_ERROR;
+    while (tpl.view_count < target_views && !*cancel) {
+        char prog[64];
+        snprintf(prog, sizeof(prog), "%zu/%u", tpl.view_count + 1, target_views);
+        if (!send_stream_msg(fd, FP_ENROLL_TOUCH, prog)) {
+            final_st = FP_ERROR;
+            break;
+        }
+
+        uint8_t gray[GX51_IMG_PIXELS];
+        int rc = cfg->sensor.capture(s, 20000u, cancel, gray);
+        if (rc != 0 || *cancel) {
+            final_st = rc < 0 ? FP_ERROR : FP_TIMEOUT;
+            memset(gray, 0, sizeof(gray));
+            break;
+        }
+
+        SigfmImgInfo *feat = sigfm_extract(gray, (int)GX51_IMG_WIDTH, (int)GX51_IMG_HEIGHT);
+        memset(gray, 0, sizeof(gray));
+        int kps = feat ? sigfm_keypoints_count(feat) : 0;
+        if (!feat || kps < 60) {
+            if (feat) sigfm_free_info(feat);
+            snprintf(prog, sizeof(prog), "%zu/%u", tpl.view_count, target_views);
+            if (!send_stream_msg(fd, FP_ENROLL_RETRY, prog)) break;
+            cfg->sensor.wait_lift(s, 4000u);
+            continue;
+        }
+
+        tpl.views[tpl.view_count++] = feat;
+        fprintf(stderr, "fphandlerd: enroll view %zu/%u finger=%s kps=%d\n",
+                tpl.view_count, target_views, finger, kps);
+        fflush(stderr);
+        snprintf(prog, sizeof(prog), "%zu/%u", tpl.view_count, target_views);
+        if (tpl.view_count < target_views) {
+            if (!send_stream_msg(fd, FP_ENROLL_LIFT, prog)) break;
+            cfg->sensor.wait_lift(s, 8000u);
+        }
+    }
+
+    cfg->sensor.close(s);
+
+    if (tpl.view_count == target_views && !*cancel) {
+        if (fp_store_save(cfg->store_dir, user, &tpl)) {
+            g_guard.failures = 0;
+            g_guard.locked_until = 0;
+            fprintf(stderr, "fphandlerd: enrolled finger=%s user=%s views=%u\n",
+                    finger, user, target_views);
+            fflush(stderr);
+            final_st = FP_OK;
+        } else {
+            final_st = FP_ERROR;
+        }
+    }
+    fp_template_free(&tpl);
+    return final_st;
+}
+
+static void serve_client(const fp_server_config_t *cfg, int fd) {
+    fp_request_t req;
+    fp_response_t resp = { .magic = FP_IPC_MAGIC, .status = FP_ERROR };
+    if (!fp_read_full(fd, &req, sizeof(req), fp_now_ms() + 1000, NULL) ||
+        req.magic != FP_IPC_MAGIC) {
+        return;
+    }
+    req.user[sizeof(req.user) - 1] = '\0';
+    req.arg[sizeof(req.arg) - 1] = '\0';
+
+    if (req.op == FP_OP_PING) {
+        resp.status = FP_OK;
+    } else if (req.op == FP_OP_STATUS) {
+        if (!peer_may_act_for(fd, req.user)) {
+            resp.status = FP_DENIED;
+        } else if (fp_now_ms() < g_guard.locked_until) {
+            resp.status = FP_LOCKED_OUT;
+        } else {
+            char names[16][64];
+            size_t count = fp_store_list(cfg->store_dir, req.user, names, 16);
+            if (count == 0) {
+                resp.status = FP_NOT_ENROLLED;
+            } else {
+                resp.status = FP_OK;
+                snprintf(resp.finger, sizeof(resp.finger), "%zu:%s", count, names[0]);
+            }
+        }
+    } else if (req.op == FP_OP_LIST) {
+        if (!peer_may_act_for(fd, req.user)) {
+            resp.status = FP_DENIED;
+        } else {
+            char names[16][64];
+            size_t count = fp_store_list(cfg->store_dir, req.user, names, 16);
+            if (req.timeout_ms < count) {
+                resp.status = FP_OK;
+                strlcpy(resp.finger, names[req.timeout_ms], sizeof(resp.finger));
+            } else {
+                resp.status = FP_NOT_ENROLLED;
+            }
+        }
+    } else if (req.op == FP_OP_DELETE) {
+        if (!peer_may_act_for(fd, req.user)) {
+            resp.status = FP_DENIED;
+        } else if (fp_store_delete(cfg->store_dir, req.user, req.arg)) {
+            fprintf(stderr, "fphandlerd: deleted finger=%s user=%s\n", req.arg, req.user);
+            fflush(stderr);
+            resp.status = FP_OK;
+            strlcpy(resp.finger, req.arg, sizeof(resp.finger));
+        } else {
+            resp.status = FP_ERROR;
+        }
+    } else if (req.op == FP_OP_ENROLL) {
+        if (!peer_may_act_for(fd, req.user)) {
+            resp.status = FP_DENIED;
+        } else {
+            watcher_t w = { .fd = fd, .stop = cfg->stop };
+            pthread_t t;
+            if (pthread_create(&t, NULL, watch_client, &w) == 0) {
+                resp.status = enroll_stream(cfg, fd, req.user, req.arg, req.timeout_ms, &w.cancel);
+                if (resp.status == FP_OK) strlcpy(resp.finger, req.arg, sizeof(resp.finger));
+                w.done = true;
+                pthread_join(t, NULL);
+            }
+        }
+    } else if (req.op == FP_OP_HID_BLINK) {
+        if (!peer_may_act_for(fd, req.user)) {
+            resp.status = FP_DENIED;
+        } else if (!cfg->sensor.hid_blink) {
+            resp.status = FP_ERROR;
+        } else {
+            resp.status = cfg->sensor.hid_blink(req.timeout_ms) ? FP_OK : FP_ERROR;
+        }
+    } else if (req.op == FP_OP_HID_TYPE) {
+        uid_t peer_uid = (uid_t)-1;
+        uint32_t count = req.timeout_ms & 0xFFu;
+        bool wake_shift = (req.timeout_ms & 0x100u) != 0;
+        if (!peer_may_act_for(fd, req.user) || !get_peer_uid(fd, &peer_uid) ||
+            fp_now_ms() > g_guard.verified_until ||
+            (peer_uid != 0 && peer_uid != g_guard.verified_uid)) {
+            resp.status = FP_DENIED;
+        } else if (count == 0 || count > 64u || !cfg->sensor.hid_type) {
+            g_guard.verified_until = 0;
+            resp.status = FP_ERROR;
+        } else {
+            /* Consume one-shot biometric token immediately */
+            g_guard.verified_until = 0;
+            bool ok = cfg->sensor.hid_type((const uint8_t *)req.arg, count, wake_shift);
+            fprintf(stderr, "fphandlerd: hid_type user=%s keys=%u wake=%d -> %s\n",
+                    req.user, count, (int)wake_shift, ok ? "OK" : "ERR");
+            fflush(stderr);
+            resp.status = ok ? FP_OK : FP_ERROR;
+        }
+        OPENSSL_cleanse(req.arg, sizeof(req.arg));
+    } else if (req.op == FP_OP_VERIFY) {
+        if (!peer_may_act_for(fd, req.user)) {
+            resp.status = FP_DENIED;
+        } else {
+            watcher_t w = { .fd = fd, .stop = cfg->stop };
+            pthread_t t;
+            if (pthread_create(&t, NULL, watch_client, &w) == 0) {
+                resp.status = verify(cfg, req.user, req.timeout_ms, &w.cancel, resp.finger);
+                w.done = true;
+                pthread_join(t, NULL);
+            }
+            if (resp.status == FP_OK) {
+                uid_t peer_uid = 0;
+                if (get_peer_uid(fd, &peer_uid)) {
+                    g_guard.verified_uid = peer_uid;
+                    g_guard.verified_until = fp_now_ms() + HID_TOKEN_VALID_MS;
+                }
+            }
+        }
+    }
+    (void)fp_write_full(fd, &resp, sizeof(resp));
+}
+
+int fp_server_run(const fp_server_config_t *cfg) {
+    struct sockaddr_un sa = { .sun_family = AF_UNIX };
+    if (strlcpy(sa.sun_path, cfg->socket_path, sizeof(sa.sun_path)) >= sizeof(sa.sun_path)) {
+        return -1;
+    }
+    signal(SIGPIPE, SIG_IGN); /* clients may hang up before we reply */
+    int ls = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (ls < 0) return -1;
+    (void)fcntl(ls, F_SETFD, FD_CLOEXEC);
+    (void)unlink(cfg->socket_path);
+    /* Any local user may connect; peer_may_act_for() decides what they can do. */
+    if (bind(ls, (struct sockaddr *)&sa, sizeof(sa)) != 0 ||
+        chmod(cfg->socket_path, 0666) != 0 || listen(ls, 8) != 0) {
+        fprintf(stderr, "fphandlerd: %s: %s\n", cfg->socket_path, strerror(errno));
+        close(ls);
+        return -1;
+    }
+
+    while (!*cfg->stop) {
+        struct pollfd p = { .fd = ls, .events = POLLIN };
+        if (poll(&p, 1, 200) <= 0) continue;
+        int fd = accept(ls, NULL, NULL);
+        if (fd < 0) continue;
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+        serve_client(cfg, fd);
+        close(fd);
+    }
+    close(ls);
+    (void)unlink(cfg->socket_path);
+    return 0;
+}

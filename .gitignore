@@ -1,0 +1,33 @@
+# Build outputs
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+*.kext/
+*.app/
+
+# Local EFI backups (contain personal serials and config.plist)
+backups/
+
+# Runtime keys, biometric templates, and logs
+*.psk
+*.fpt
+t0_baseline.bin
+*.log
+*.tmp
+
+# macOS and editors
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+.vscode/
+.idea/
+*.swp
+*~

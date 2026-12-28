@@ -1,0 +1,67 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+#ifndef FPHANDLER_IPC_H
+#define FPHANDLER_IPC_H
+
+#include <signal.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define FP_SOCKET_PATH "/var/run/fphandler.sock"
+#define FP_IPC_MAGIC   0x46504832u /* "FPH2" */
+
+enum {
+    FP_OP_PING      = 1,
+    FP_OP_VERIFY    = 2,
+    FP_OP_STATUS    = 3,
+    FP_OP_LIST      = 4,
+    FP_OP_DELETE    = 5,
+    FP_OP_ENROLL    = 6,
+    FP_OP_HID_TYPE  = 7,
+    FP_OP_HID_BLINK = 8,
+};
+
+typedef enum {
+    FP_OK = 0,          /* verify/delete/list/enroll/hid complete */
+    FP_NO_MATCH,
+    FP_TIMEOUT,
+    FP_NOT_ENROLLED,
+    FP_LOCKED_OUT,      /* too many consecutive failures */
+    FP_DENIED,          /* caller may not act for this user */
+    FP_ERROR,
+    /* Streaming progress states emitted during FP_OP_ENROLL */
+    FP_ENROLL_TOUCH = 10,
+    FP_ENROLL_LIFT  = 11,
+    FP_ENROLL_RETRY = 12,
+} fp_status_t;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t op;
+    uint32_t timeout_ms;
+    char user[64];
+    char arg[128];
+} fp_request_t;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t status;
+    char finger[64];
+} fp_response_t;
+
+/* Transfer exactly len bytes or fail. deadline_ms is on the fp_now_ms() clock.
+ * Stops early if *cancel becomes non-zero (cancel may be NULL). */
+bool fp_read_full(int fd, void *buf, size_t len, uint64_t deadline_ms,
+                  const volatile sig_atomic_t *cancel);
+bool fp_write_full(int fd, const void *buf, size_t len);
+uint64_t fp_now_ms(void);
+
+/* Ask the daemon to run op. Returns FP_ERROR if it is unreachable. */
+fp_status_t fp_client_call_arg(const char *socket_path, uint32_t op, const char *user,
+                               const char *arg, uint32_t timeout_ms,
+                               const volatile sig_atomic_t *cancel, char finger_out[64]);
+fp_status_t fp_client_call(const char *socket_path, uint32_t op, const char *user,
+                           uint32_t timeout_ms, const volatile sig_atomic_t *cancel,
+                           char finger_out[64]);
+
+#endif
