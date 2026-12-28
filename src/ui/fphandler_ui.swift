@@ -37,6 +37,7 @@ private enum FpStatus: UInt32 {
     case enrollTouch = 10
     case enrollLift  = 11
     case enrollRetry = 12
+    case enrollShift = 13
 }
 
 private struct FpReply {
@@ -178,7 +179,7 @@ private final class CancellableIpcCall {
 
         while let msg = readReply(sock) {
             switch msg.status {
-            case .enrollTouch, .enrollLift, .enrollRetry:
+            case .enrollTouch, .enrollLift, .enrollRetry, .enrollShift:
                 onProgress(msg)
             default:
                 return msg
@@ -408,6 +409,7 @@ private enum KeyInjector {
 private final class EnrollWindowController: NSWindowController, NSWindowDelegate {
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
+    private let guideLabel = NSTextField(labelWithString: "")
     private let statusLabel = NSTextField(labelWithString: "")
     private let progressBar = NSProgressIndicator()
     private let actionButton = NSButton(title: "İptal", target: nil, action: nil)
@@ -419,7 +421,7 @@ private final class EnrollWindowController: NSWindowController, NSWindowDelegate
     init(fingerName: String, totalViews: Int, onComplete: @escaping (Bool) -> Void) {
         self.onComplete = onComplete
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 390, height: 245),
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 280),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -434,7 +436,7 @@ private final class EnrollWindowController: NSWindowController, NSWindowDelegate
         let content = NSView(frame: win.contentRect(forFrameRect: win.frame))
         win.contentView = content
 
-        iconView.frame = NSRect(x: 159, y: 150, width: 72, height: 72)
+        iconView.frame = NSRect(x: 174, y: 184, width: 72, height: 72)
         iconView.imageScaling = .scaleProportionallyUpOrDown
         if let img = NSImage(systemSymbolName: "touchid", accessibilityDescription: "Touch ID") {
             let cfg = NSImage.SymbolConfiguration(pointSize: 56, weight: .light)
@@ -443,27 +445,34 @@ private final class EnrollWindowController: NSWindowController, NSWindowDelegate
         iconView.contentTintColor = .systemBlue
         content.addSubview(iconView)
 
-        titleLabel.frame = NSRect(x: 20, y: 118, width: 350, height: 24)
+        titleLabel.frame = NSRect(x: 20, y: 152, width: 380, height: 24)
         titleLabel.alignment = .center
         titleLabel.font = .boldSystemFont(ofSize: 15)
         titleLabel.stringValue = "Parmak: \(fingerName)"
         content.addSubview(titleLabel)
 
-        statusLabel.frame = NSRect(x: 20, y: 86, width: 350, height: 28)
+        guideLabel.frame = NSRect(x: 20, y: 118, width: 380, height: 30)
+        guideLabel.alignment = .center
+        guideLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        guideLabel.textColor = .labelColor
+        guideLabel.stringValue = "Sensör hazırlanıyor..."
+        content.addSubview(guideLabel)
+
+        statusLabel.frame = NSRect(x: 20, y: 90, width: 380, height: 24)
         statusLabel.alignment = .center
-        statusLabel.font = .systemFont(ofSize: 13)
+        statusLabel.font = .systemFont(ofSize: 12)
         statusLabel.textColor = .secondaryLabelColor
-        statusLabel.stringValue = "Sensör hazırlanıyor..."
+        statusLabel.stringValue = "Her adımda parmağınızı hafif kaydırarak tüm yüzeyi tanıtın."
         content.addSubview(statusLabel)
 
-        progressBar.frame = NSRect(x: 40, y: 60, width: 310, height: 18)
+        progressBar.frame = NSRect(x: 40, y: 62, width: 340, height: 18)
         progressBar.isIndeterminate = false
         progressBar.minValue = 0
         progressBar.maxValue = Double(totalViews)
         progressBar.doubleValue = 0
         content.addSubview(progressBar)
 
-        actionButton.frame = NSRect(x: 145, y: 18, width: 100, height: 30)
+        actionButton.frame = NSRect(x: 160, y: 18, width: 100, height: 30)
         actionButton.bezelStyle = .rounded
         actionButton.target = self
         actionButton.action = #selector(onActionClick)
@@ -495,8 +504,19 @@ private final class EnrollWindowController: NSWindowController, NSWindowDelegate
     private func parseStep(_ detail: String) -> (Int, Int) {
         let parts = detail.split(separator: "/")
         let cur = parts.first.flatMap { Int($0) } ?? 0
-        let tot = parts.count > 1 ? (Int(parts[1]) ?? 10) : 10
+        let tot = parts.count > 1 ? (Int(parts[1]) ?? 12) : 12
         return (cur, tot)
+    }
+
+    private func guidanceText(step: Int, total: Int) -> String {
+        switch step {
+        case 1...4: return "Parmağınızın ORTASINI düz şekilde dokundurun"
+        case 5...6: return "Parmağınızı hafif YUKARI (uç kısmına) kaydırın"
+        case 7...8: return "Parmağınızı hafif AŞAĞI (alt kısmına) kaydırın"
+        case 9:     return "Parmağınızın SOL yan kenarını dokundurun"
+        case 10:    return "Parmağınızın SAĞ yan kenarını dokundurun"
+        default:    return "Günlük kullanımdaki gibi hafif AÇILI dokundurun"
+        }
     }
 
     private func handleProgress(_ msg: FpReply) {
@@ -506,14 +526,21 @@ private final class EnrollWindowController: NSWindowController, NSWindowDelegate
         case .enrollTouch:
             progressBar.doubleValue = Double(max(0, cur - 1))
             iconView.contentTintColor = .systemBlue
-            statusLabel.stringValue = "Parmağınızı sensöre dokundurun (\(cur)/\(tot))"
+            guideLabel.stringValue = "Adım \(cur)/\(tot): \(guidanceText(step: cur, total: tot))"
+            statusLabel.stringValue = "Parmağınızı sensöre sabitçe bastırın..."
         case .enrollLift:
             progressBar.doubleValue = Double(cur)
             iconView.contentTintColor = .systemGreen
-            statusLabel.stringValue = "Harika! Parmağınızı kaldırın (\(cur)/\(tot))"
+            guideLabel.stringValue = "Harika! (\(cur)/\(tot))"
+            statusLabel.stringValue = "Parmağınızı sensörden kaldırın..."
         case .enrollRetry:
             iconView.contentTintColor = .systemOrange
-            statusLabel.stringValue = "Düşük kalite — kaldırıp tekrar sıkıca dokundurun"
+            guideLabel.stringValue = "Düşük kalite — tekrar deneyin"
+            statusLabel.stringValue = "Parmağınızı kaldırıp sensörü kaplayacak şekilde bastırın."
+        case .enrollShift:
+            iconView.contentTintColor = .systemOrange
+            guideLabel.stringValue = "Aynı nokta tekrarlandı (\(cur)/\(tot))"
+            statusLabel.stringValue = "Kaldırıp parmağınızı 2–3 mm farklı bir yöne kaydırın!"
         default:
             break
         }
@@ -526,15 +553,18 @@ private final class EnrollWindowController: NSWindowController, NSWindowDelegate
         if reply.status == .ok {
             progressBar.doubleValue = progressBar.maxValue
             iconView.contentTintColor = .systemGreen
-            statusLabel.stringValue = "'\(finger)' başarıyla kaydedildi ✓"
+            guideLabel.stringValue = "'\(finger)' başarıyla kaydedildi ✓"
+            statusLabel.stringValue = "Kullandıkça sistem yeni açıları da otomatik öğrenecek."
             onComplete(true)
         } else if reply.status == .timeout {
             iconView.contentTintColor = .systemRed
-            statusLabel.stringValue = "Zaman aşımı veya iptal edildi."
+            guideLabel.stringValue = "Zaman aşımı veya iptal edildi."
+            statusLabel.stringValue = ""
             onComplete(false)
         } else {
             iconView.contentTintColor = .systemRed
-            statusLabel.stringValue = "Kayıt başarısız oldu (sensör/daemon hatası)."
+            guideLabel.stringValue = "Kayıt başarısız oldu (sensör/daemon hatası)."
+            statusLabel.stringValue = ""
             onComplete(false)
         }
     }
@@ -1013,7 +1043,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let alert = NSAlert()
         alert.messageText = "Yeni Parmak İzi Ekle"
-        alert.informativeText = "Kaydedilecek parmak için bir ad seçin veya yazın (harf, rakam, '-' kullanın). Ardından 10 kez sensöre dokunacaksınız."
+        alert.informativeText = "Kaydedilecek parmak için bir ad seçin veya yazın. Ardından 12 adımlı rehberle parmağınızın orta, uç, alt ve yan kenarlarını tanıtacaksınız."
         alert.addButton(withTitle: "Başlat")
         alert.addButton(withTitle: "İptal")
 
@@ -1035,14 +1065,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let ctrl = EnrollWindowController(fingerName: name, totalViews: 10) { [weak self] success in
+        let ctrl = EnrollWindowController(fingerName: name, totalViews: 12) { [weak self] success in
             guard let self = self else { return }
             self.isEnrolling = false
             self.setLastEvent(success ? "'\(name)' kaydedildi ✓" : "Kayıt tamamlanmadı")
             self.refreshDaemonStatus()
         }
         enrollController = ctrl
-        ctrl.start(user: currentUser, finger: name, views: 10, queue: workQueue)
+        ctrl.start(user: currentUser, finger: name, views: 12, queue: workQueue)
     }
 
     @objc private func onDeleteFingerprint(_ sender: NSMenuItem) {

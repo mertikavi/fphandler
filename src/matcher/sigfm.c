@@ -830,6 +830,269 @@ sigfm_pixel_overlap_metrics(SigfmImgInfo *probe, SigfmImgInfo *enrolled,
 }
 
 /* -------------------------------------------------------------------------
+ * Direct coarse-to-fine 2D ZNCC template matcher (translation + rotation)
+ * ---------------------------------------------------------------------- */
+
+static void
+rotate_u8_bilinear(const uint8_t *src, int w, int h, double degrees,
+                   uint8_t *dst, uint8_t *mask)
+{
+  double rad = degrees * 3.14159265358979323846 / 180.0;
+  double cs = cos(rad), sn = sin(rad);
+  double cx = (w - 1) * 0.5, cy = (h - 1) * 0.5;
+
+  for (int y = 0; y < h; y++)
+    {
+      double dy = y - cy;
+      for (int x = 0; x < w; x++)
+        {
+          double dx = x - cx;
+          double sx = cx + dx * cs + dy * sn;
+          double sy = cy - dx * sn + dy * cs;
+          int x0 = (int)floor(sx);
+          int y0 = (int)floor(sy);
+          if (x0 >= 0 && x0 < w - 1 && y0 >= 0 && y0 < h - 1)
+            {
+              double fx = sx - x0;
+              double fy = sy - y0;
+              double v00 = src[y0 * w + x0];
+              double v10 = src[y0 * w + x0 + 1];
+              double v01 = src[(y0 + 1) * w + x0];
+              double v11 = src[(y0 + 1) * w + x0 + 1];
+              double v = (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy)
+                         + (v01 * (1.0 - fx) + v11 * fx) * fy;
+              int iv = (int)lrint(v);
+              if (iv < 0) iv = 0;
+              if (iv > 255) iv = 255;
+              dst[y * w + x] = (uint8_t)iv;
+              mask[y * w + x] = 1;
+            }
+          else
+            {
+              dst[y * w + x] = 128;
+              mask[y * w + x] = 0;
+            }
+        }
+    }
+}
+
+static void
+downsample_2x_mask(const uint8_t *src, const uint8_t *smask, int w, int h,
+                   float *dst, uint8_t *dmask)
+{
+  int hw = w / 2, hh = h / 2;
+  for (int y = 0; y < hh; y++)
+    {
+      for (int x = 0; x < hw; x++)
+        {
+          int sx = x * 2, sy = y * 2;
+          if (!smask
+              || (smask[sy * w + sx] && smask[sy * w + sx + 1]
+                  && smask[(sy + 1) * w + sx] && smask[(sy + 1) * w + sx + 1]))
+            {
+              dst[y * hw + x]
+                  = 0.25f
+                    * (float)(src[sy * w + sx] + src[sy * w + sx + 1]
+                              + src[(sy + 1) * w + sx] + src[(sy + 1) * w + sx + 1]);
+              dmask[y * hw + x] = 1;
+            }
+          else
+            {
+              dst[y * hw + x] = 128.0f;
+              dmask[y * hw + x] = 0;
+            }
+        }
+    }
+}
+
+static float
+zncc_shifted_f32(const float *a, const uint8_t *amask, const float *b,
+                 int w, int h, int dx, int dy, int min_overlap)
+{
+  int x0 = dx < 0 ? -dx : 0;
+  int x1 = dx > 0 ? w - dx : w;
+  int y0 = dy < 0 ? -dy : 0;
+  int y1 = dy > 0 ? h - dy : h;
+  if (x1 <= x0 || y1 <= y0)
+    return -1.0f;
+
+  float sx = 0.0f, sy = 0.0f, sxx = 0.0f, syy = 0.0f, sxy = 0.0f;
+  int n = 0;
+  for (int y = y0; y < y1; y++)
+    {
+      const float *ar = a + y * w;
+      const uint8_t *mr = amask + y * w;
+      const float *br = b + (y + dy) * w + dx;
+      for (int x = x0; x < x1; x++)
+        {
+          if (!mr[x])
+            continue;
+          float av = ar[x];
+          float bv = br[x];
+          sx += av;
+          sy += bv;
+          sxx += av * av;
+          syy += bv * bv;
+          sxy += av * bv;
+          n++;
+        }
+    }
+  if (n < min_overlap)
+    return -1.0f;
+  float fn = (float)n;
+  float vx = sxx - sx * sx / fn;
+  float vy = syy - sy * sy / fn;
+  if (vx < 1e-3f || vy < 1e-3f)
+    return -1.0f;
+  float cov = sxy - sx * sy / fn;
+  return cov / sqrtf(vx * vy);
+}
+
+static void
+zncc_shifted_u8_full(const uint8_t *a, const uint8_t *amask, const uint8_t *b,
+                     int w, int h, int dx, int dy,
+                     int *out_overlap, int *out_zncc_milli, int *out_agree_permille)
+{
+  int x0 = dx < 0 ? -dx : 0;
+  int x1 = dx > 0 ? w - dx : w;
+  int y0 = dy < 0 ? -dy : 0;
+  int y1 = dy > 0 ? h - dy : h;
+
+  double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
+  int n = 0;
+  for (int y = y0; y < y1; y++)
+    {
+      const uint8_t *ar = a + y * w;
+      const uint8_t *mr = amask + y * w;
+      const uint8_t *br = b + (y + dy) * w + dx;
+      for (int x = x0; x < x1; x++)
+        {
+          if (!mr[x])
+            continue;
+          double av = ar[x], bv = br[x];
+          sx += av; sy += bv;
+          sxx += av * av; syy += bv * bv; sxy += av * bv;
+          n++;
+        }
+    }
+  *out_overlap = n;
+  if (n < 1600)
+    {
+      *out_zncc_milli = 0;
+      *out_agree_permille = 0;
+      return;
+    }
+
+  double mx = sx / n, my = sy / n;
+  double vx = sxx - sx * sx / n;
+  double vy = syy - sy * sy / n;
+  double cov = sxy - sx * sy / n;
+  double zncc = (vx > 1e-6 && vy > 1e-6) ? cov / sqrt(vx * vy) : 0.0;
+  zncc = CLAMP(zncc, -1.0, 1.0);
+
+  int agree = 0;
+  for (int y = y0; y < y1; y++)
+    {
+      const uint8_t *ar = a + y * w;
+      const uint8_t *mr = amask + y * w;
+      const uint8_t *br = b + (y + dy) * w + dx;
+      for (int x = x0; x < x1; x++)
+        {
+          if (!mr[x])
+            continue;
+          if ((ar[x] >= mx) == (br[x] >= my))
+            agree++;
+        }
+    }
+  *out_zncc_milli = (int)lrint(zncc * 1000.0);
+  *out_agree_permille = (int)((1000LL * agree + n / 2) / n);
+}
+
+int
+sigfm_direct_ncc_match(const SigfmImgInfo *probe, const SigfmImgInfo *enrolled,
+                       int *out_overlap, int *out_zncc_milli,
+                       int *out_agree_permille)
+{
+  if (out_overlap) *out_overlap = 0;
+  if (out_zncc_milli) *out_zncc_milli = 0;
+  if (out_agree_permille) *out_agree_permille = 0;
+
+  if (!probe || !enrolled || !probe->pix || !enrolled->pix
+      || probe->width != 80 || probe->height != 64
+      || enrolled->width != 80 || enrolled->height != 64)
+    return 0;
+
+  const int w = 80, h = 64, hw = 40, hh = 32;
+  float enr_half[40 * 32];
+  uint8_t enr_mask[40 * 32];
+  downsample_2x_mask(enrolled->pix, NULL, w, h, enr_half, enr_mask);
+
+  static const double kCoarseAngles[9] = { -24, -18, -12, -6, 0, 6, 12, 18, 24 };
+  float best_coarse = -1.0f;
+  double best_ang = 0.0;
+  int best_dx = 0, best_dy = 0;
+
+  uint8_t rot_full[80 * 64];
+  uint8_t rot_mask[80 * 64];
+  float prb_half[40 * 32];
+  uint8_t prb_hmask[40 * 32];
+
+  /* Coarse search on 40x32 (covers +-28 px X, +-20 px Y, +-24 deg) */
+  for (int a = 0; a < 9; a++)
+    {
+      rotate_u8_bilinear(probe->pix, w, h, kCoarseAngles[a], rot_full, rot_mask);
+      downsample_2x_mask(rot_full, rot_mask, w, h, prb_half, prb_hmask);
+      for (int dy = -10; dy <= 10; dy += 2)
+        {
+          for (int dx = -14; dx <= 14; dx += 2)
+            {
+              float z = zncc_shifted_f32(prb_half, prb_hmask, enr_half, hw, hh, dx, dy, 450);
+              if (z > best_coarse)
+                {
+                  best_coarse = z;
+                  best_ang = kCoarseAngles[a];
+                  best_dx = dx;
+                  best_dy = dy;
+                }
+            }
+        }
+    }
+
+  if (best_coarse < 0.22f)
+    return 0;
+
+  /* Fine refinement on full 80x64 around the coarse peak (+-3 deg, +-3 px) */
+  int best_ovl = 0, best_zncc = 0, best_agr = 0;
+  for (int da = -3; da <= 3; da += 3)
+    {
+      double ang = best_ang + (double)da;
+      rotate_u8_bilinear(probe->pix, w, h, ang, rot_full, rot_mask);
+      int cx = best_dx * 2;
+      int cy = best_dy * 2;
+      for (int dy = cy - 3; dy <= cy + 3; dy++)
+        {
+          for (int dx = cx - 3; dx <= cx + 3; dx++)
+            {
+              int ovl = 0, zncc = 0, agr = 0;
+              zncc_shifted_u8_full(rot_full, rot_mask, enrolled->pix, w, h, dx, dy,
+                                   &ovl, &zncc, &agr);
+              if (zncc > best_zncc)
+                {
+                  best_zncc = zncc;
+                  best_ovl = ovl;
+                  best_agr = agr;
+                }
+            }
+        }
+    }
+
+  if (out_overlap) *out_overlap = best_ovl;
+  if (out_zncc_milli) *out_zncc_milli = best_zncc;
+  if (out_agree_permille) *out_agree_permille = best_agr;
+  return best_ovl >= 1600 ? 1 : 0;
+}
+
+/* -------------------------------------------------------------------------
  * Public API
  * ---------------------------------------------------------------------- */
 

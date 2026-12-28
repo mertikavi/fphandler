@@ -26,6 +26,10 @@ static int sensor_capture(void *s, uint32_t timeout_ms, volatile bool *cancel,
     return gx51_session_capture_finger(s, timeout_ms, cancel, gray);
 }
 
+static int sensor_capture_if_present(void *s, uint8_t gray[GX51_IMG_PIXELS]) {
+    return gx51_session_capture_if_present(s, gray);
+}
+
 static void sensor_wait_lift(void *s, uint32_t timeout_ms) {
     (void)gx51_session_wait_lift(s, timeout_ms);
 }
@@ -84,7 +88,8 @@ int main(void) {
 
     fp_server_config_t cfg = {
         .socket_path = FP_SOCKET_PATH,
-        .sensor = { sensor_open, sensor_capture, sensor_wait_lift, sensor_close,
+        .sensor = { sensor_open, sensor_capture, sensor_capture_if_present,
+                    sensor_wait_lift, sensor_close,
                     sensor_hid_type, sensor_hid_blink },
         .stop = &g_stop,
     };

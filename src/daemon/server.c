@@ -116,21 +116,56 @@ static fp_status_t verify(const fp_server_config_t *cfg, const char *user,
         fp_match_metrics_t m = {0};
         bool ok = probe && fp_store_verify_probe_ex(cfg->store_dir, user, probe,
                                                     FP_MATCH_THRESHOLD, finger, &m);
-        if (probe) sigfm_free_info(probe);
         memset(gray, 0, sizeof(gray));
 
-        fprintf(stderr, "fphandlerd: verify user=%s attempt=%d/%d result=%s finger=%s "
+        /* Instant in-touch retry: if first frame missed while finger was still settling,
+         * grab one quick follow-up frame via 0x20 if finger is still resting on sensor. */
+        if (!ok && !*cancel && cfg->sensor.capture_if_present &&
+            cfg->sensor.capture_if_present(s, gray) == 0) {
+            SigfmImgInfo *probe2 = sigfm_extract(gray, (int)GX51_IMG_WIDTH, (int)GX51_IMG_HEIGHT);
+            memset(gray, 0, sizeof(gray));
+            if (probe2) {
+                fp_match_metrics_t m2 = {0};
+                char finger2[64] = {0};
+                bool ok2 = fp_store_verify_probe_ex(cfg->store_dir, user, probe2,
+                                                    FP_MATCH_THRESHOLD, finger2, &m2);
+                if (ok2 || m2.zncc_milli > m.zncc_milli) {
+                    if (probe) sigfm_free_info(probe);
+                    probe = probe2;
+                    probe_kps = sigfm_keypoints_count(probe2);
+                    m = m2;
+                    ok = ok2;
+                    if (ok2) strlcpy(finger, finger2, 64);
+                } else {
+                    sigfm_free_info(probe2);
+                }
+            }
+        }
+
+        const char *via = !ok ? "-" : m.direct_ncc_pass ? "ncc" : m.photometric_pass ? "photo" : "ransac";
+        fprintf(stderr, "fphandlerd: verify user=%s attempt=%d/%d result=%s via=%s finger=%s "
                         "kps=%d inliers=%d zncc=%.3f overlap=%d agree=%.1f%%\n",
-                user, attempt + 1, TRIES_PER_CALL, ok ? "MATCH" : "NO_MATCH",
+                user, attempt + 1, TRIES_PER_CALL, ok ? "MATCH" : "NO_MATCH", via,
                 ok ? finger : "-", probe_kps, m.inliers, m.zncc_milli / 1000.0,
                 m.overlap, m.agree_permille / 10.0);
         fflush(stderr);
 
         if (ok) {
+            /* Online template learning: safely append distinct high-confidence angles */
+            if (probe && m.overlap >= 2200 && m.zncc_milli >= 720 &&
+                m.zncc_milli < 880 && m.agree_permille >= 800) {
+                if (fp_store_learn_view(cfg->store_dir, user, finger, probe)) {
+                    fprintf(stderr, "fphandlerd: learned new view for %s/%s (zncc=%.3f)\n",
+                            user, finger, m.zncc_milli / 1000.0);
+                    fflush(stderr);
+                }
+            }
+            if (probe) sigfm_free_info(probe);
             g_guard.failures = 0;
             st = FP_OK;
             break;
         }
+        if (probe) sigfm_free_info(probe);
         finger[0] = '\0';
         st = FP_NO_MATCH;
         if (++g_guard.failures >= LOCKOUT_FAILURES) {
@@ -166,7 +201,7 @@ static fp_status_t enroll_stream(const fp_server_config_t *cfg, int fd,
                                  const char *user, const char *finger,
                                  uint32_t target_views, volatile bool *cancel) {
     if (!valid_finger_arg(finger)) return FP_ERROR;
-    if (target_views == 0) target_views = 10;
+    if (target_views == 0) target_views = 12;
     if (target_views < 3) target_views = 3;
     if (target_views > FP_MAX_VIEWS_PER_PRINT) target_views = FP_MAX_VIEWS_PER_PRINT;
 
@@ -182,6 +217,7 @@ static fp_status_t enroll_stream(const fp_server_config_t *cfg, int fd,
     strlcpy(tpl.name, finger, sizeof(tpl.name));
 
     fp_status_t final_st = FP_ERROR;
+    int dup_nudges = 0;
     while (tpl.view_count < target_views && !*cancel) {
         char prog[64];
         snprintf(prog, sizeof(prog), "%zu/%u", tpl.view_count + 1, target_views);
@@ -208,6 +244,30 @@ static fp_status_t enroll_stream(const fp_server_config_t *cfg, int fd,
             cfg->sensor.wait_lift(s, 4000u);
             continue;
         }
+
+        /* Encourage coverage diversity after the first 2 center views:
+         * if this scan is nearly identical (zncc >= 0.89) to an existing view,
+         * nudge the user to shift slightly (up to 2 nudges per step). */
+        if (tpl.view_count >= 2 && dup_nudges < 2) {
+            bool too_similar = false;
+            for (size_t i = 0; i < tpl.view_count; i++) {
+                int ovl = 0, zncc = 0, agr = 0;
+                if (sigfm_direct_ncc_match(feat, tpl.views[i], &ovl, &zncc, &agr) &&
+                    ovl >= 3800 && zncc >= 890) {
+                    too_similar = true;
+                    break;
+                }
+            }
+            if (too_similar) {
+                sigfm_free_info(feat);
+                dup_nudges++;
+                snprintf(prog, sizeof(prog), "%zu/%u", tpl.view_count + 1, target_views);
+                if (!send_stream_msg(fd, FP_ENROLL_SHIFT, prog)) break;
+                cfg->sensor.wait_lift(s, 5000u);
+                continue;
+            }
+        }
+        dup_nudges = 0;
 
         tpl.views[tpl.view_count++] = feat;
         fprintf(stderr, "fphandlerd: enroll view %zu/%u finger=%s kps=%d\n",

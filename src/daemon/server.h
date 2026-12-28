@@ -13,6 +13,7 @@ typedef struct {
     void *(*open)(void);
     int (*capture)(void *s, uint32_t timeout_ms, volatile bool *cancel,
                    uint8_t gray[GX51_IMG_PIXELS]);
+    int (*capture_if_present)(void *s, uint8_t gray[GX51_IMG_PIXELS]);
     void (*wait_lift)(void *s, uint32_t timeout_ms);
     void (*close)(void *s);
     bool (*hid_type)(const uint8_t *pairs, size_t key_count, bool wake_shift);

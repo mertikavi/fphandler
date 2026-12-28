@@ -86,12 +86,22 @@ static int cmd_init_test(bool verbose) {
     return (rc == 0) ? 0 : 1;
 }
 
+static const char *enroll_step_hint(size_t step, size_t total) {
+    if (step < 4) return "Place CENTER of finger flat on sensor";
+    if (step < 6) return "Shift slightly UP (closer to fingertip)";
+    if (step < 8) return "Shift slightly DOWN (lower pad)";
+    if (step == 8) return "Rest LEFT edge of finger on sensor";
+    if (step == 9) return "Rest RIGHT edge of finger on sensor";
+    if (step + 1 < total) return "Touch at your natural everyday angle";
+    return "One final touch at a slightly tilted angle";
+}
+
 static int cmd_enroll(const char *finger, size_t target_views, bool verbose) {
     const char *user = resolve_target_user();
     if (target_views < 3) target_views = 3;
     if (target_views > FP_MAX_VIEWS_PER_PRINT) target_views = FP_MAX_VIEWS_PER_PRINT;
 
-    printf("Enrolling finger '%s' for user '%s' (%zu touches)...\n", finger, user, target_views);
+    printf("Enrolling finger '%s' for user '%s' (%zu guided touches)...\n", finger, user, target_views);
     gx51_session_t *s = gx51_session_open(NULL, false, verbose);
     if (!s) {
         fprintf(stderr, "Failed to initialize fingerprint sensor.\n");
@@ -102,8 +112,10 @@ static int cmd_enroll(const char *finger, size_t target_views, bool verbose) {
     memset(&tpl, 0, sizeof(tpl));
     snprintf(tpl.name, sizeof(tpl.name), "%s", finger);
 
+    int dup_nudges = 0;
     while (tpl.view_count < target_views && !g_cancelled) {
-        printf("  [%zu/%zu] Touch the fingerprint sensor...\n", tpl.view_count + 1, target_views);
+        printf("  [%zu/%zu] %s...\n", tpl.view_count + 1, target_views,
+               enroll_step_hint(tpl.view_count, target_views));
         fflush(stdout);
 
         uint8_t gray[GX51_IMG_PIXELS];
@@ -118,13 +130,31 @@ static int cmd_enroll(const char *finger, size_t target_views, bool verbose) {
 
         SigfmImgInfo *feat = sigfm_extract(gray, (int)GX51_IMG_WIDTH, (int)GX51_IMG_HEIGHT);
         int kps = feat ? sigfm_keypoints_count(feat) : 0;
-        if (!feat || kps < 35) {
-            printf("  Low quality scan (%d keypoints) — please press firmly and try again.\n", kps);
+        if (!feat || kps < 60) {
+            printf("  Low quality scan (%d keypoints) — press firmly and try again.\n", kps);
             if (feat) sigfm_free_info(feat);
         } else {
-            tpl.views[tpl.view_count++] = feat;
-            printf("  Captured view %zu/%zu (%d keypoints).\n", tpl.view_count, target_views, kps);
-            if (verbose) gx51_image_print_ascii(gray);
+            bool too_similar = false;
+            if (tpl.view_count >= 2 && dup_nudges < 2) {
+                for (size_t i = 0; i < tpl.view_count; i++) {
+                    int ovl = 0, zncc = 0, agr = 0;
+                    if (sigfm_direct_ncc_match(feat, tpl.views[i], &ovl, &zncc, &agr) &&
+                        ovl >= 3800 && zncc >= 890) {
+                        too_similar = true;
+                        break;
+                    }
+                }
+            }
+            if (too_similar) {
+                printf("  Almost identical spot — lift and shift your finger slightly.\n");
+                sigfm_free_info(feat);
+                dup_nudges++;
+            } else {
+                dup_nudges = 0;
+                tpl.views[tpl.view_count++] = feat;
+                printf("  Captured view %zu/%zu (%d keypoints).\n", tpl.view_count, target_views, kps);
+                if (verbose) gx51_image_print_ascii(gray);
+            }
         }
 
         if (tpl.view_count < target_views) {
@@ -194,10 +224,10 @@ static int cmd_verify(uint32_t timeout_sec, bool verbose) {
     sigfm_free_info(probe);
 
     if (ok) {
+        const char *via = m.direct_ncc_pass ? "2d-ncc" : m.photometric_pass ? "photo+ransac" : "ransac";
         printf("MATCH finger=%s inliers=%d zncc=%.3f overlap=%d agree=%.1f%% (%s)\n",
                matched, m.inliers, m.zncc_milli / 1000.0, m.overlap,
-               m.agree_permille / 10.0,
-               m.photometric_pass ? "photometric+ransac" : "ransac");
+               m.agree_permille / 10.0, via);
         return 0;
     }
     printf("NO_MATCH best_inliers=%d (threshold=%d) zncc=%.3f overlap=%d agree=%.1f%%\n",
@@ -334,7 +364,7 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "enroll") == 0) {
         const char *finger = "right-index";
-        size_t views = 10;
+        size_t views = 12;
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--views") == 0 && i + 1 < argc) {
                 views = (size_t)atoi(argv[++i]);

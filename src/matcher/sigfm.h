@@ -60,6 +60,13 @@ extern "C"
                                   int *out_zncc_milli,
                                   int *out_agree_permille);
 
+  /* Direct coarse-to-fine 2D normalized cross-correlation (translation + rotation)
+   * on the normalized 80x64 pixel images. Works even when FAST-9 keypoints fail
+   * under dry/light/shifted touches. Returns 1 if a valid alignment was found. */
+  int sigfm_direct_ncc_match(const SigfmImgInfo *probe, const SigfmImgInfo *enrolled,
+                             int *out_overlap, int *out_zncc_milli,
+                             int *out_agree_permille);
+
 #ifdef __cplusplus
 }
 #endif

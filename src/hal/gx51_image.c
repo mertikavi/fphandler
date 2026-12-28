@@ -81,33 +81,83 @@ void gx51_image_normalize(const uint16_t raw[GX51_IMG_PIXELS],
                           bool has_baseline,
                           uint8_t out_gray[GX51_IMG_PIXELS]) {
     double diff[GX51_IMG_PIXELS];
-    double gsum = 0.0;
 
-    for (size_t i = 0; i < GX51_IMG_PIXELS; i++) {
-        double v = (double)raw[i];
-        if (has_baseline && baseline) {
-            v -= (double)baseline[i];
+    if (has_baseline && baseline) {
+        /* Orthogonal projection against T0 baseline: removes both additive AND
+         * multiplicative/gain-drifted fixed-pattern sensor noise (Cov(diff, t0) == 0). */
+        double r_mean = 0.0, t_mean = 0.0;
+        for (size_t i = 0; i < GX51_IMG_PIXELS; i++) {
+            r_mean += (double)raw[i];
+            t_mean += (double)baseline[i];
         }
-        diff[i] = v;
-        gsum += v;
+        r_mean /= (double)GX51_IMG_PIXELS;
+        t_mean /= (double)GX51_IMG_PIXELS;
+
+        double cov = 0.0, tvar = 0.0;
+        for (size_t i = 0; i < GX51_IMG_PIXELS; i++) {
+            double dr = (double)raw[i] - r_mean;
+            double dt = (double)baseline[i] - t_mean;
+            cov  += dr * dt;
+            tvar += dt * dt;
+        }
+        double alpha = 1.0;
+        if (tvar > 1e-3) {
+            alpha = cov / tvar;
+            if (alpha < 0.25) alpha = 0.25;
+            if (alpha > 3.0)  alpha = 3.0;
+        }
+        for (size_t i = 0; i < GX51_IMG_PIXELS; i++) {
+            diff[i] = ((double)raw[i] - r_mean) - alpha * ((double)baseline[i] - t_mean);
+        }
+    } else {
+        double r_mean = 0.0;
+        for (size_t i = 0; i < GX51_IMG_PIXELS; i++) r_mean += (double)raw[i];
+        r_mean /= (double)GX51_IMG_PIXELS;
+        for (size_t i = 0; i < GX51_IMG_PIXELS; i++) diff[i] = (double)raw[i] - r_mean;
     }
 
-    double gmean = gsum / (double)GX51_IMG_PIXELS;
+    /* 3x3 binomial/Gaussian smoothing suppresses pixel-level residual FPN while
+     * preserving 4-7 px fingerprint ridge/valley frequencies. */
+    double smooth[GX51_IMG_PIXELS];
+    for (int y = 0; y < (int)GX51_IMG_HEIGHT; y++) {
+        for (int x = 0; x < (int)GX51_IMG_WIDTH; x++) {
+            double wsum = 0.0, vsum = 0.0;
+            for (int dy = -1; dy <= 1; dy++) {
+                int ny = y + dy;
+                if (ny < 0 || ny >= (int)GX51_IMG_HEIGHT) continue;
+                double wy = (dy == 0) ? 2.0 : 1.0;
+                for (int dx = -1; dx <= 1; dx++) {
+                    int nx = x + dx;
+                    if (nx < 0 || nx >= (int)GX51_IMG_WIDTH) continue;
+                    double w = wy * ((dx == 0) ? 2.0 : 1.0);
+                    vsum += w * diff[(size_t)ny * GX51_IMG_WIDTH + (size_t)nx];
+                    wsum += w;
+                }
+            }
+            smooth[(size_t)y * GX51_IMG_WIDTH + (size_t)x] = vsum / wsum;
+        }
+    }
+
+    double gmean = 0.0;
+    for (size_t i = 0; i < GX51_IMG_PIXELS; i++) gmean += smooth[i];
+    gmean /= (double)GX51_IMG_PIXELS;
+
     double gvar = 0.0;
     for (size_t i = 0; i < GX51_IMG_PIXELS; i++) {
-        double d = diff[i] - gmean;
+        double d = smooth[i] - gmean;
         gvar += d * d;
     }
     double gstd = sqrt(gvar / (double)GX51_IMG_PIXELS);
-    if (gstd < 1e-6) {
+    /* Reject empty/no-contact frames so background noise is never amplified into fake prints. */
+    if (gstd < 10.0) {
         memset(out_gray, 128, GX51_IMG_PIXELS);
         return;
     }
 
-    /* Local contrast normalization (11x11 window): strips low-frequency finger
-     * tilt / uneven pressure gradients while preserving 4-6 px ridge/valley detail. */
-    double min_std = gstd * 0.25;
-    if (min_std < 4.0) min_std = 4.0;
+    /* Local contrast normalization (11x11 window) with a high noise floor:
+     * untouched sensor border stays flat gray instead of amplifying sensor FPN. */
+    double min_std = gstd * 0.65;
+    if (min_std < 22.0) min_std = 22.0;
 
     double norm[GX51_IMG_PIXELS];
     double sorted[GX51_IMG_PIXELS];
@@ -123,7 +173,7 @@ void gx51_image_normalize(const uint16_t raw[GX51_IMG_PIXELS],
             double sum = 0.0, sum2 = 0.0;
             int cnt = 0;
             for (int ny = y0; ny <= y1; ny++) {
-                const double *row = diff + (size_t)ny * GX51_IMG_WIDTH;
+                const double *row = smooth + (size_t)ny * GX51_IMG_WIDTH;
                 for (int nx = x0; nx <= x1; nx++) {
                     double pv = row[nx];
                     sum += pv;
@@ -137,7 +187,7 @@ void gx51_image_normalize(const uint16_t raw[GX51_IMG_PIXELS],
             double denom = lstd > min_std ? lstd : min_std;
 
             size_t idx = (size_t)y * GX51_IMG_WIDTH + (size_t)x;
-            double nv = (diff[idx] - mu) / denom;
+            double nv = (smooth[idx] - mu) / denom;
             norm[idx] = nv;
             sorted[idx] = nv;
         }
@@ -157,36 +207,11 @@ void gx51_image_normalize(const uint16_t raw[GX51_IMG_PIXELS],
         return;
     }
 
-    uint8_t stretched[GX51_IMG_PIXELS];
     for (size_t i = 0; i < GX51_IMG_PIXELS; i++) {
         double val = ((norm[i] - lo) * 255.0) / span;
         if (val < 0.0) val = 0.0;
         if (val > 255.0) val = 255.0;
-        stretched[i] = (uint8_t)(val + 0.5);
-    }
-
-    /* Gentle 3x3 unsharp enhancement to sharpen ridges for FAST-9/BRIEF */
-    for (size_t y = 0; y < GX51_IMG_HEIGHT; y++) {
-        for (size_t x = 0; x < GX51_IMG_WIDTH; x++) {
-            int32_t sum = 0;
-            int32_t cnt = 0;
-            for (int dy = -1; dy <= 1; dy++) {
-                int ny = (int)y + dy;
-                if (ny < 0 || ny >= (int)GX51_IMG_HEIGHT) continue;
-                for (int dx = -1; dx <= 1; dx++) {
-                    int nx = (int)x + dx;
-                    if (nx < 0 || nx >= (int)GX51_IMG_WIDTH) continue;
-                    sum += stretched[(size_t)ny * GX51_IMG_WIDTH + (size_t)nx];
-                    cnt++;
-                }
-            }
-            int32_t blur = sum / cnt;
-            int32_t center = stretched[y * GX51_IMG_WIDTH + x];
-            int32_t sharp = center + (center - blur) / 3;
-            if (sharp < 0) sharp = 0;
-            if (sharp > 255) sharp = 255;
-            out_gray[y * GX51_IMG_WIDTH + x] = (uint8_t)sharp;
-        }
+        out_gray[i] = (uint8_t)(val + 0.5);
     }
 }
 

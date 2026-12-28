@@ -237,6 +237,7 @@ bool fp_store_verify_probe_ex(const char *base_dir, const char *user,
                     best.zncc_milli = zncc;
                     best.agree_permille = agree;
                     best.photometric_pass = photo_ok;
+                    best.direct_ncc_pass = false;
                     snprintf(best_name, sizeof(best_name), "%s", tpl.name);
                 }
             }
@@ -248,12 +249,65 @@ bool fp_store_verify_probe_ex(const char *base_dir, const char *user,
         if (variants[r]) sigfm_free_info(variants[r]);
     }
 
+    /* Stage 2: If FAST-9/RANSAC did not match (e.g. shifted, rotated, dry, or light touch),
+     * run direct coarse-to-fine 2D ZNCC template matching across +-28px / +-24 deg. */
+    if (!any_match) {
+        for (size_t i = 0; i < count; i++) {
+            fp_template_t tpl;
+            if (!fp_store_load(base_dir, user, names[i], &tpl)) continue;
+            for (size_t v = 0; v < tpl.view_count; v++) {
+                int ovl = 0, zncc = 0, agree = 0;
+                if (!sigfm_direct_ncc_match(probe, tpl.views[v], &ovl, &zncc, &agree)) {
+                    continue;
+                }
+                bool ncc_ok = (ovl >= FP_DIRECT_NCC_MIN_OVERLAP &&
+                               zncc >= FP_DIRECT_NCC_MIN_ZNCC &&
+                               agree >= FP_DIRECT_NCC_MIN_AGREE);
+                bool better = false;
+                if (ncc_ok && !any_match) {
+                    better = true;
+                } else if (ncc_ok == any_match && zncc > best.zncc_milli) {
+                    better = true;
+                }
+                if (better) {
+                    any_match = ncc_ok;
+                    best.overlap = ovl;
+                    best.zncc_milli = zncc;
+                    best.agree_permille = agree;
+                    best.direct_ncc_pass = ncc_ok;
+                    snprintf(best_name, sizeof(best_name), "%s", tpl.name);
+                }
+            }
+            fp_template_free(&tpl);
+        }
+    }
+
     if (metrics_out) *metrics_out = best;
     if (any_match) {
         if (matched_finger) snprintf(matched_finger, 64, "%s", best_name);
         return true;
     }
     return false;
+}
+
+bool fp_store_learn_view(const char *base_dir, const char *user,
+                         const char *finger_name, SigfmImgInfo *probe) {
+    if (!probe || !finger_name || !*finger_name) return false;
+    fp_template_t tpl;
+    if (!fp_store_load(base_dir, user, finger_name, &tpl)) return false;
+    if (tpl.view_count >= FP_MAX_VIEWS_PER_PRINT) {
+        fp_template_free(&tpl);
+        return false;
+    }
+    SigfmImgInfo *copy = sigfm_copy_info(probe);
+    if (!copy) {
+        fp_template_free(&tpl);
+        return false;
+    }
+    tpl.views[tpl.view_count++] = copy;
+    bool ok = fp_store_save(base_dir, user, &tpl);
+    fp_template_free(&tpl);
+    return ok;
 }
 
 bool fp_store_verify_probe(const char *base_dir, const char *user,

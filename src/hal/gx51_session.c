@@ -1269,6 +1269,22 @@ int gx51_session_capture_immediate(gx51_session_t *s, uint8_t out_gray[GX51_IMG_
     return 0;
 }
 
+int gx51_session_capture_if_present(gx51_session_t *s, uint8_t out_gray[GX51_IMG_PIXELS]) {
+    if (!s || !s->info.tls_active || !out_gray) return -1;
+    uint8_t tf = 0;
+    uint16_t sample[6] = {0};
+    if (!fdt_manual_read(s, &tf, sample) || (tf & 0x3Fu) == 0) {
+        return 1; /* Finger already lifted */
+    }
+    usleep(60000);
+    uint16_t raw[GX51_IMG_PIXELS];
+    if (!capture_raw_frame(s, 0x20u, raw) || !gx51_image_raw_has_signal(raw)) {
+        return -2;
+    }
+    gx51_image_normalize(raw, s->t0_baseline, s->info.baseline_ready, out_gray);
+    return 0;
+}
+
 int gx51_session_capture_finger(gx51_session_t *s,
                                 uint32_t timeout_ms,
                                 volatile bool *cancel_flag,

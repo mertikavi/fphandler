@@ -8,13 +8,16 @@
 
 #include "matcher/sigfm.h"
 
-#define FP_DEFAULT_STORE_DIR   "/var/db/fphandler/templates"
-#define FP_MAX_VIEWS_PER_PRINT 16u
-#define FP_MATCH_THRESHOLD     14   /* Direct RANSAC inlier threshold for 80x64 sensor */
-#define FP_PHOTOMETRIC_MIN_INLIERS 4
-#define FP_PHOTOMETRIC_MIN_OVERLAP 900
-#define FP_PHOTOMETRIC_MIN_ZNCC    420  /* 0.420 ZNCC (bench: genuine 0.678-0.926 vs impostor 0.000-0.094) */
-#define FP_PHOTOMETRIC_MIN_AGREE   660  /* 66.0% ridge agreement (bench: genuine 76.8-90.8% vs impostor <=53.6%) */
+#define FP_DEFAULT_STORE_DIR       "/var/db/fphandler/templates"
+#define FP_MAX_VIEWS_PER_PRINT     24u
+#define FP_MATCH_THRESHOLD         14   /* Direct RANSAC inlier threshold (impostor max=4) */
+#define FP_PHOTOMETRIC_MIN_INLIERS 5
+#define FP_PHOTOMETRIC_MIN_OVERLAP 1800
+#define FP_PHOTOMETRIC_MIN_ZNCC    640  /* 0.640 ZNCC (genuine 0.781-0.951 vs impostor <=0.560) */
+#define FP_PHOTOMETRIC_MIN_AGREE   755  /* 75.5% ridge agreement (genuine >=83.4% vs impostor <=71.0%) */
+#define FP_DIRECT_NCC_MIN_OVERLAP  2000 /* >= 39% of 80x64 sensor area */
+#define FP_DIRECT_NCC_MIN_ZNCC     650  /* 0.650 direct 2D ZNCC (translation + rotation) */
+#define FP_DIRECT_NCC_MIN_AGREE    760  /* 76.0% ridge agreement */
 
 typedef struct {
     int inliers;
@@ -22,6 +25,7 @@ typedef struct {
     int zncc_milli;
     int agree_permille;
     bool photometric_pass;
+    bool direct_ncc_pass;
 } fp_match_metrics_t;
 
 typedef struct {
@@ -55,5 +59,10 @@ bool fp_store_verify_probe(const char *base_dir, const char *user,
 bool fp_store_verify_probe_ex(const char *base_dir, const char *user,
                               SigfmImgInfo *probe, int threshold,
                               char matched_finger[64], fp_match_metrics_t *metrics_out);
+
+/* Append a newly verified high-confidence probe view to an existing template
+ * (up to FP_MAX_VIEWS_PER_PRINT) so coverage improves naturally over time. */
+bool fp_store_learn_view(const char *base_dir, const char *user,
+                         const char *finger_name, SigfmImgInfo *probe);
 
 #endif /* FPHANDLER_STORAGE_TEMPLATE_STORE_H */

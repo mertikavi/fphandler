@@ -33,6 +33,7 @@ typedef enum {
     FP_ENROLL_TOUCH = 10,
     FP_ENROLL_LIFT  = 11,
     FP_ENROLL_RETRY = 12,
+    FP_ENROLL_SHIFT = 13, /* Duplicate spot detected: ask user to move finger slightly */
 } fp_status_t;
 
 typedef struct {

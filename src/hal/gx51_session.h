@@ -59,4 +59,8 @@ bool gx51_session_wait_lift(gx51_session_t *s, uint32_t timeout_ms);
 int gx51_session_capture_immediate(gx51_session_t *s,
                                    uint8_t out_gray[GX51_IMG_PIXELS]);
 
+/* Grab a quick follow-up frame via cmd 0x20 if the finger is still resting on sensor. */
+int gx51_session_capture_if_present(gx51_session_t *s,
+                                    uint8_t out_gray[GX51_IMG_PIXELS]);
+
 #endif /* FPHANDLER_HAL_GX51_SESSION_H */
