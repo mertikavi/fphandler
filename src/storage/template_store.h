@@ -10,14 +10,11 @@
 
 #define FP_DEFAULT_STORE_DIR       "/var/db/fphandler/templates"
 #define FP_MAX_VIEWS_PER_PRINT     24u
-#define FP_MATCH_THRESHOLD         14   /* Direct RANSAC inlier threshold (impostor max=4) */
+#define FP_MATCH_THRESHOLD         12   /* Direct RANSAC inlier threshold (impostors stay <=4) */
 #define FP_PHOTOMETRIC_MIN_INLIERS 5
-#define FP_PHOTOMETRIC_MIN_OVERLAP 1800
-#define FP_PHOTOMETRIC_MIN_ZNCC    640  /* 0.640 ZNCC (genuine 0.781-0.951 vs impostor <=0.560) */
-#define FP_PHOTOMETRIC_MIN_AGREE   755  /* 75.5% ridge agreement (genuine >=83.4% vs impostor <=71.0%) */
-#define FP_DIRECT_NCC_MIN_OVERLAP  2000 /* >= 39% of 80x64 sensor area */
-#define FP_DIRECT_NCC_MIN_ZNCC     650  /* 0.650 direct 2D ZNCC (translation + rotation) */
-#define FP_DIRECT_NCC_MIN_AGREE    760  /* 76.0% ridge agreement */
+#define FP_PHOTOMETRIC_MIN_OVERLAP 1500
+#define FP_PHOTOMETRIC_MIN_ZNCC    700  /* 0.700 ZNCC when aligned by >=6 RANSAC inliers */
+#define FP_PHOTOMETRIC_MIN_AGREE   780  /* 78.0% ridge agreement */
 
 typedef struct {
     int inliers;

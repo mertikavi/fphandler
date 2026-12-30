@@ -41,6 +41,7 @@ static void *s_open(void) {
 }
 static int s_capture(void *s, uint32_t timeout_ms, volatile bool *cancel, uint8_t *gray) {
     (void)s;
+    if (g_mode == BROKEN) return -1;
     g_captures++;
     if (g_mode == NEVER) {
         for (uint32_t t = 0; t < timeout_ms; t += 10) {

@@ -997,7 +997,7 @@ static bool capture_raw_frame(gx51_session_t *s, uint8_t cmd, uint16_t out[GX51_
 
     bool got_ack = false;
     for (int attempt = 0; attempt < 3 && !got_ack; attempt++) {
-        usleep(attempt == 0 ? 25000 : 40000);
+        usleep(attempt == 0 ? 10000 : 30000);
         wait_irq_low(s, 300);
 
         /* Drain any stale packet left over from asynchronous FDT-down */
@@ -1038,8 +1038,8 @@ static bool capture_raw_frame(gx51_session_t *s, uint8_t cmd, uint16_t out[GX51_
         return false;
     }
 
-    /* Stay completely silent on SPI during analog readout (~85 ms) */
-    usleep(85000);
+    /* Stay completely silent on SPI during analog readout (~73 ms) */
+    usleep(76000);
 
     uint64_t deadline = monotonic_ms() + 2000;
     while (monotonic_ms() < deadline) {
@@ -1276,7 +1276,7 @@ int gx51_session_capture_if_present(gx51_session_t *s, uint8_t out_gray[GX51_IMG
     if (!fdt_manual_read(s, &tf, sample) || (tf & 0x3Fu) == 0) {
         return 1; /* Finger already lifted */
     }
-    usleep(60000);
+    usleep(35000);
     uint16_t raw[GX51_IMG_PIXELS];
     if (!capture_raw_frame(s, 0x20u, raw) || !gx51_image_raw_has_signal(raw)) {
         return -2;
@@ -1297,7 +1297,7 @@ int gx51_session_capture_finger(gx51_session_t *s,
     uint16_t init_sample[6] = {0};
     if (fdt_manual_read(s, &init_tf, init_sample) && (init_tf & 0x3Fu) != 0) {
         if (s->verbose) printf("gx51: finger already present (touchflag=0x%02x)\n", init_tf);
-        usleep(95000);
+        usleep(55000);
         uint16_t raw[GX51_IMG_PIXELS];
         if (!capture_raw_frame(s, 0x20u, raw) || !gx51_image_raw_has_signal(raw)) {
             return -2;
@@ -1313,7 +1313,7 @@ int gx51_session_capture_finger(gx51_session_t *s,
         if (cancel_flag && *cancel_flag) return 1;
 
         if (!armed) {
-            usleep(80000);
+            usleep(20000);
             uint8_t fdt_data[16];
             fdt_data[0] = 0x08u;
             fdt_data[1] = 0x01u;
@@ -1349,8 +1349,8 @@ int gx51_session_capture_finger(gx51_session_t *s,
             free(rpkt);
             if ((tf & 0x3Fu) != 0) {
                 if (s->verbose) printf("gx51: finger down detected (touchflag=0x%02x)\n", tf);
-                /* Allow finger pad ~95 ms to settle flat onto the capacitive array */
-                usleep(95000);
+                /* Allow finger pad ~55 ms to settle flat onto the capacitive array */
+                usleep(55000);
                 return gx51_session_capture_immediate(s, out_gray);
             }
             armed = false;

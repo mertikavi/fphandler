@@ -852,7 +852,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 cachedLockHidPairs = HidLayoutMapper.encodePassword(pw)
                 fputs("FphandlerUI: screenLocked hidPairs=\((cachedLockHidPairs?.count ?? 0) / 2)\n", stderr)
                 fflush(stderr)
-                startLockScreenLoop(initialDelaySec: 1.0)
+                startLockScreenLoop(initialDelaySec: 0.45)
             } else {
                 fputs("FphandlerUI: screenLocked but no Keychain password saved\n", stderr)
                 fflush(stderr)
@@ -901,20 +901,24 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 if !self.screenLocked || self.screenAsleep { break }
 
                 if reply.status == .ok {
-                    self.emitLockFeedback(pattern: 1, soundName: "Pop")
+                    if self.lockFeedbackEnabled {
+                        DispatchQueue.main.async {
+                            NSSound(named: NSSound.Name("Pop"))?.play()
+                        }
+                    }
                     KeyInjector.unlockWithPassword(pw, preEncodedPairs: self.cachedLockHidPairs,
                                                    user: self.currentUser, wakeShift: true)
-                    Thread.sleep(forTimeInterval: 1.8)
+                    Thread.sleep(forTimeInterval: 1.2)
                 } else if reply.status == .noMatch {
                     self.emitLockFeedback(pattern: 2, soundName: "Basso")
-                    Thread.sleep(forTimeInterval: 0.8)
+                    Thread.sleep(forTimeInterval: 0.15)
                 } else if reply.status == .lockedOut {
                     self.emitLockFeedback(pattern: 3, soundName: "Basso")
                     Thread.sleep(forTimeInterval: 3.0)
                 } else if reply.status == .notEnrolled || reply.status == .error {
-                    Thread.sleep(forTimeInterval: 3.0)
+                    Thread.sleep(forTimeInterval: 2.0)
                 } else {
-                    Thread.sleep(forTimeInterval: 0.4)
+                    Thread.sleep(forTimeInterval: 0.1)
                 }
             }
         }

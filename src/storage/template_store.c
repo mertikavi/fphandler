@@ -179,6 +179,18 @@ size_t fp_store_list(const char *base_dir, const char *user,
     return count;
 }
 
+static bool strict_geometric_photo_pass(int inliers, int ovl, int zncc, int agree) {
+    /* Require genuine geometric keypoint alignment (inliers >= 5) PLUS strong
+     * aligned ridge correlation. Impostors stay <= 4 inliers and <= 0.56 ZNCC. */
+    if (inliers >= 6) {
+        return (ovl >= 1500 && zncc >= 700 && agree >= 780);
+    }
+    if (inliers == 5) {
+        return (ovl >= 1800 && zncc >= 740 && agree >= 800);
+    }
+    return false;
+}
+
 bool fp_store_verify_probe_ex(const char *base_dir, const char *user,
                               SigfmImgInfo *probe, int threshold,
                               char matched_finger[64], fp_match_metrics_t *metrics_out) {
@@ -191,95 +203,54 @@ bool fp_store_verify_probe_ex(const char *base_dir, const char *user,
     size_t count = fp_store_list(base_dir, user, names, 16);
     if (count == 0) return false;
 
+    fp_template_t tpls[16];
+    size_t n_tpls = 0;
+    for (size_t i = 0; i < count && n_tpls < 16; i++) {
+        if (fp_store_load(base_dir, user, names[i], &tpls[n_tpls])) {
+            n_tpls++;
+        }
+    }
+    if (n_tpls == 0) return false;
+
     bool any_match = false;
     char best_name[64] = {0};
 
-    /* Unsteered BRIEF-256 benefits from dense small-angle rotation sampling up to +-20 deg. */
+    /* Single-pass hardware-POPCNT FAST-9/BRIEF-256 + RANSAC + aligned ZNCC.
+     * Tests upright (0 deg) first, then +-7, +-14, +-20 deg; exits immediately on match. */
     static const double kAngles[7] = { 0.0, -7.0, 7.0, -14.0, 14.0, -20.0, 20.0 };
-    SigfmImgInfo *variants[7] = { probe, NULL, NULL, NULL, NULL, NULL, NULL };
-    for (int r = 1; r < 7; r++) {
-        variants[r] = sigfm_rotate_extract(probe, kAngles[r]);
-    }
+    for (int r = 0; r < 7 && !any_match; r++) {
+        SigfmImgInfo *cand = (r == 0) ? probe : sigfm_rotate_extract(probe, kAngles[r]);
+        if (!cand) continue;
 
-    for (size_t i = 0; i < count; i++) {
-        fp_template_t tpl;
-        if (!fp_store_load(base_dir, user, names[i], &tpl)) continue;
-        for (size_t v = 0; v < tpl.view_count; v++) {
-            for (int r = 0; r < 7; r++) {
-                if (!variants[r]) continue;
-                int score = sigfm_match_score(variants[r], tpl.views[v]);
-                int inl = score, ovl = 0, zncc = 0, agree = 0;
-                bool photo_ok = false;
+        for (size_t i = 0; i < n_tpls && !any_match; i++) {
+            for (size_t v = 0; v < tpls[i].view_count; v++) {
+                int ovl = 0, zncc = 0, agree = 0;
+                int inl = sigfm_match_with_metrics(cand, tpls[i].views[v], 5,
+                                                   &ovl, &zncc, &agree);
+                bool photo_ok = strict_geometric_photo_pass(inl, ovl, zncc, agree);
+                bool is_pass = (inl >= threshold) || photo_ok;
 
-                if (score >= 4) {
-                    if (sigfm_pixel_overlap_metrics(variants[r], tpl.views[v],
-                                                    &inl, &ovl, &zncc, &agree)) {
-                        photo_ok = (inl >= FP_PHOTOMETRIC_MIN_INLIERS &&
-                                    ovl >= FP_PHOTOMETRIC_MIN_OVERLAP &&
-                                    zncc >= FP_PHOTOMETRIC_MIN_ZNCC &&
-                                    agree >= FP_PHOTOMETRIC_MIN_AGREE);
-                    }
-                }
-
-                bool is_pass = (score >= threshold) || photo_ok;
-                bool better = false;
-                if (is_pass && !any_match) {
-                    better = true;
-                } else if (is_pass == any_match) {
-                    if (zncc > best.zncc_milli || (zncc == best.zncc_milli && score > best.inliers)) {
-                        better = true;
-                    }
-                }
-                if (better) {
-                    any_match = is_pass;
-                    best.inliers = score;
+                if (is_pass || inl > best.inliers ||
+                    (inl == best.inliers && zncc > best.zncc_milli)) {
+                    best.inliers = inl;
                     best.overlap = ovl;
                     best.zncc_milli = zncc;
                     best.agree_permille = agree;
                     best.photometric_pass = photo_ok;
                     best.direct_ncc_pass = false;
-                    snprintf(best_name, sizeof(best_name), "%s", tpl.name);
+                    snprintf(best_name, sizeof(best_name), "%s", tpls[i].name);
+                    if (is_pass) {
+                        any_match = true;
+                        break;
+                    }
                 }
             }
         }
-        fp_template_free(&tpl);
+        if (r > 0) sigfm_free_info(cand);
     }
 
-    for (int r = 1; r < 7; r++) {
-        if (variants[r]) sigfm_free_info(variants[r]);
-    }
-
-    /* Stage 2: If FAST-9/RANSAC did not match (e.g. shifted, rotated, dry, or light touch),
-     * run direct coarse-to-fine 2D ZNCC template matching across +-28px / +-24 deg. */
-    if (!any_match) {
-        for (size_t i = 0; i < count; i++) {
-            fp_template_t tpl;
-            if (!fp_store_load(base_dir, user, names[i], &tpl)) continue;
-            for (size_t v = 0; v < tpl.view_count; v++) {
-                int ovl = 0, zncc = 0, agree = 0;
-                if (!sigfm_direct_ncc_match(probe, tpl.views[v], &ovl, &zncc, &agree)) {
-                    continue;
-                }
-                bool ncc_ok = (ovl >= FP_DIRECT_NCC_MIN_OVERLAP &&
-                               zncc >= FP_DIRECT_NCC_MIN_ZNCC &&
-                               agree >= FP_DIRECT_NCC_MIN_AGREE);
-                bool better = false;
-                if (ncc_ok && !any_match) {
-                    better = true;
-                } else if (ncc_ok == any_match && zncc > best.zncc_milli) {
-                    better = true;
-                }
-                if (better) {
-                    any_match = ncc_ok;
-                    best.overlap = ovl;
-                    best.zncc_milli = zncc;
-                    best.agree_permille = agree;
-                    best.direct_ncc_pass = ncc_ok;
-                    snprintf(best_name, sizeof(best_name), "%s", tpl.name);
-                }
-            }
-            fp_template_free(&tpl);
-        }
+    for (size_t i = 0; i < n_tpls; i++) {
+        fp_template_free(&tpls[i]);
     }
 
     if (metrics_out) *metrics_out = best;

@@ -22,7 +22,7 @@ target_include_directories(fphandler_matcher PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(fphandler_matcher PUBLIC m)
-target_compile_options(fphandler_matcher PRIVATE -O2 -Wall -Wno-unused-parameter -Wno-sign-compare)
+target_compile_options(fphandler_matcher PRIVATE -O3 -mpopcnt -Wall -Wno-unused-parameter -Wno-sign-compare)
 
 add_library(fphandler_hal STATIC
     src/hal/usb_probe.c

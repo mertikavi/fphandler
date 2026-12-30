@@ -26,6 +26,7 @@
 #define LOCKOUT_FAILURES   5
 #define LOCKOUT_MS         (60u * 1000u)
 #define HID_TOKEN_VALID_MS 5000u
+#define WARM_IDLE_MS       45000u
 
 /* Requests are handled one at a time on the accept thread, so no locking. The
  * lockout is global: one sensor, and usernames must not multiply attempts. */
@@ -34,7 +35,27 @@ static struct {
     uint64_t locked_until;
     uint64_t verified_until;
     uid_t verified_uid;
+    void *warm_session;
+    uint64_t warm_last_used;
 } g_guard;
+
+static void warm_close(const fp_server_config_t *cfg) {
+    if (g_guard.warm_session) {
+        cfg->sensor.close(g_guard.warm_session);
+        g_guard.warm_session = NULL;
+    }
+    g_guard.warm_last_used = 0;
+}
+
+static void *warm_acquire(const fp_server_config_t *cfg) {
+    if (!g_guard.warm_session) {
+        g_guard.warm_session = cfg->sensor.open();
+    }
+    if (g_guard.warm_session) {
+        g_guard.warm_last_used = fp_now_ms();
+    }
+    return g_guard.warm_session;
+}
 
 typedef struct {
     int fd;
@@ -87,7 +108,7 @@ static fp_status_t verify(const fp_server_config_t *cfg, const char *user,
     char names[1][64];
     if (fp_store_list(cfg->store_dir, user, names, 1) == 0) return FP_NOT_ENROLLED;
 
-    void *s = cfg->sensor.open();
+    void *s = warm_acquire(cfg);
     if (!s) {
         fprintf(stderr, "fphandlerd: sensor open failed for user=%s\n", user);
         fflush(stderr);
@@ -103,14 +124,31 @@ static fp_status_t verify(const fp_server_config_t *cfg, const char *user,
         }
         uint8_t gray[GX51_IMG_PIXELS];
         int rc = cfg->sensor.capture(s, (uint32_t)(deadline - now), cancel, gray);
+        if (rc < 0 && !*cancel) {
+            /* Stale warm session (e.g. after S3 sleep): reopen cleanly once and retry */
+            warm_close(cfg);
+            s = warm_acquire(cfg);
+            if (!s) {
+                st = FP_ERROR;
+                break;
+            }
+            now = fp_now_ms();
+            if (now >= deadline) {
+                st = FP_TIMEOUT;
+                break;
+            }
+            rc = cfg->sensor.capture(s, (uint32_t)(deadline - now), cancel, gray);
+        }
         if (rc != 0 || *cancel) {
             st = rc < 0 ? FP_ERROR : FP_TIMEOUT;
+            if (rc < 0) warm_close(cfg);
             fprintf(stderr, "fphandlerd: capture user=%s rc=%d cancel=%d -> status=%d\n",
                     user, rc, (int)*cancel, (int)st);
             fflush(stderr);
             break;
         }
 
+        uint64_t t_match = fp_now_ms();
         SigfmImgInfo *probe = sigfm_extract(gray, (int)GX51_IMG_WIDTH, (int)GX51_IMG_HEIGHT);
         int probe_kps = probe ? sigfm_keypoints_count(probe) : 0;
         fp_match_metrics_t m = {0};
@@ -118,9 +156,10 @@ static fp_status_t verify(const fp_server_config_t *cfg, const char *user,
                                                     FP_MATCH_THRESHOLD, finger, &m);
         memset(gray, 0, sizeof(gray));
 
-        /* Instant in-touch retry: if first frame missed while finger was still settling,
-         * grab one quick follow-up frame via 0x20 if finger is still resting on sensor. */
-        if (!ok && !*cancel && cfg->sensor.capture_if_present &&
+        /* Smart in-touch retry: only take a quick second frame if the first scan was
+         * low quality (finger still settling) or nearly matched geometrically. */
+        if (!ok && !*cancel && (probe_kps < 85 || (m.inliers >= 4 && m.zncc_milli >= 550)) &&
+            cfg->sensor.capture_if_present &&
             cfg->sensor.capture_if_present(s, gray) == 0) {
             SigfmImgInfo *probe2 = sigfm_extract(gray, (int)GX51_IMG_WIDTH, (int)GX51_IMG_HEIGHT);
             memset(gray, 0, sizeof(gray));
@@ -141,19 +180,20 @@ static fp_status_t verify(const fp_server_config_t *cfg, const char *user,
                 }
             }
         }
+        uint64_t match_ms = fp_now_ms() - t_match;
 
         const char *via = !ok ? "-" : m.direct_ncc_pass ? "ncc" : m.photometric_pass ? "photo" : "ransac";
-        fprintf(stderr, "fphandlerd: verify user=%s attempt=%d/%d result=%s via=%s finger=%s "
-                        "kps=%d inliers=%d zncc=%.3f overlap=%d agree=%.1f%%\n",
-                user, attempt + 1, TRIES_PER_CALL, ok ? "MATCH" : "NO_MATCH", via,
+        fprintf(stderr, "fphandlerd: verify user=%s result=%s via=%s finger=%s "
+                        "kps=%d inliers=%d zncc=%.3f overlap=%d agree=%.1f%% match_ms=%llu\n",
+                user, ok ? "MATCH" : "NO_MATCH", via,
                 ok ? finger : "-", probe_kps, m.inliers, m.zncc_milli / 1000.0,
-                m.overlap, m.agree_permille / 10.0);
+                m.overlap, m.agree_permille / 10.0, match_ms);
         fflush(stderr);
 
         if (ok) {
-            /* Online template learning: safely append distinct high-confidence angles */
-            if (probe && m.overlap >= 2200 && m.zncc_milli >= 720 &&
-                m.zncc_milli < 880 && m.agree_permille >= 800) {
+            /* Online template learning: only learn strictly verified genuine views */
+            if (probe && m.inliers >= 6 && m.overlap >= 2000 && m.zncc_milli >= 760 &&
+                m.zncc_milli < 880 && m.agree_permille >= 820) {
                 if (fp_store_learn_view(cfg->store_dir, user, finger, probe)) {
                     fprintf(stderr, "fphandlerd: learned new view for %s/%s (zncc=%.3f)\n",
                             user, finger, m.zncc_milli / 1000.0);
@@ -176,7 +216,9 @@ static fp_status_t verify(const fp_server_config_t *cfg, const char *user,
         }
         if (attempt + 1 < TRIES_PER_CALL) cfg->sensor.wait_lift(s, 2000);
     }
-    cfg->sensor.close(s);
+    if (g_guard.warm_session) {
+        g_guard.warm_last_used = fp_now_ms();
+    }
     return st;
 }
 
@@ -205,6 +247,8 @@ static fp_status_t enroll_stream(const fp_server_config_t *cfg, int fd,
     if (target_views < 3) target_views = 3;
     if (target_views > FP_MAX_VIEWS_PER_PRINT) target_views = FP_MAX_VIEWS_PER_PRINT;
 
+    /* Close any warm session so enrollment starts with a fresh T0 baseline */
+    warm_close(cfg);
     void *s = cfg->sensor.open();
     if (!s) {
         fprintf(stderr, "fphandlerd: enroll sensor open failed for user=%s\n", user);
@@ -433,6 +477,9 @@ int fp_server_run(const fp_server_config_t *cfg) {
     }
 
     while (!*cfg->stop) {
+        if (g_guard.warm_session && fp_now_ms() - g_guard.warm_last_used >= WARM_IDLE_MS) {
+            warm_close(cfg);
+        }
         struct pollfd p = { .fd = ls, .events = POLLIN };
         if (poll(&p, 1, 200) <= 0) continue;
         int fd = accept(ls, NULL, NULL);
@@ -441,6 +488,7 @@ int fp_server_run(const fp_server_config_t *cfg) {
         serve_client(cfg, fd);
         close(fd);
     }
+    warm_close(cfg);
     close(ls);
     (void)unlink(cfg->socket_path);
     return 0;

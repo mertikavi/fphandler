@@ -48,7 +48,7 @@ static bool sensor_hid_type(const uint8_t *pairs, size_t key_count, bool wake_sh
     if (wake_shift) {
         /* Tap Left Shift (modifier 0x02, usage 0) to wake Lock Screen password field */
         if (fp_spi_send_hid_key(h, 0x02u, 0x00u) != 0) ok = false;
-        usleep(350000);
+        usleep(110000);
     }
     for (size_t i = 0; ok && i < key_count; i++) {
         uint8_t mod = pairs[i * 2];
@@ -57,10 +57,10 @@ static bool sensor_hid_type(const uint8_t *pairs, size_t key_count, bool wake_sh
             ok = false;
             break;
         }
-        usleep(14000);
+        usleep(5000);
     }
     if (ok) {
-        usleep(30000);
+        usleep(12000);
         /* Press Return (HID usage 0x28) */
         if (fp_spi_send_hid_key(h, 0x00u, 0x28u) != 0) ok = false;
     }
@@ -72,10 +72,10 @@ static bool sensor_hid_type(const uint8_t *pairs, size_t key_count, bool wake_sh
 }
 
 static bool sensor_hid_blink(uint32_t pattern) {
-    /* 1 = MATCH (1 short pulse), 2 = NO_MATCH (2 quick blinks), 3 = LOCKED_OUT (3 longer blinks) */
-    if (pattern == 1u) return fp_hid_blink_caps(1, 130u, 80u);
-    if (pattern == 3u) return fp_hid_blink_caps(3, 190u, 110u);
-    return fp_hid_blink_caps(2, 115u, 95u);
+    /* 1 = MATCH (1 short pulse), 2 = NO_MATCH (2 crisp quick blinks), 3 = LOCKED_OUT (3 longer blinks) */
+    if (pattern == 1u) return fp_hid_blink_caps(1, 90u, 60u);
+    if (pattern == 3u) return fp_hid_blink_caps(3, 150u, 90u);
+    return fp_hid_blink_caps(2, 85u, 65u);
 }
 
 int main(void) {

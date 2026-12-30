@@ -60,9 +60,24 @@ extern "C"
                                   int *out_zncc_milli,
                                   int *out_agree_permille);
 
-  /* Direct coarse-to-fine 2D normalized cross-correlation (translation + rotation)
-   * on the normalized 80x64 pixel images. Works even when FAST-9 keypoints fail
-   * under dry/light/shifted touches. Returns 1 if a valid alignment was found. */
+  /* Single-pass combined RANSAC + pixel overlap metrics (avoids running KNN/RANSAC twice).
+   * Only computes pixel overlap/ZNCC when inliers >= min_inliers_for_photo.
+   * Returns RANSAC inlier count. */
+  int sigfm_match_with_metrics(SigfmImgInfo *probe, SigfmImgInfo *enrolled,
+                               int min_inliers_for_photo,
+                               int *out_overlap, int *out_zncc_milli,
+                               int *out_agree_permille);
+
+  /* Precomputed multi-angle 2D NCC probe: builds rotated/downsampled pyramids
+   * ONCE per scan and matches against many enrolled views ~20x faster. */
+  typedef struct SigfmNccProbe SigfmNccProbe;
+  SigfmNccProbe *sigfm_ncc_probe_create(const SigfmImgInfo *probe);
+  void sigfm_ncc_probe_free(SigfmNccProbe *p);
+  int sigfm_ncc_probe_match(const SigfmNccProbe *p, const SigfmImgInfo *enrolled,
+                            int *out_overlap, int *out_zncc_milli,
+                            int *out_agree_permille);
+
+  /* Convenience single-pair wrapper around SigfmNccProbe. */
   int sigfm_direct_ncc_match(const SigfmImgInfo *probe, const SigfmImgInfo *enrolled,
                              int *out_overlap, int *out_zncc_milli,
                              int *out_agree_permille);

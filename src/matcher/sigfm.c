@@ -164,10 +164,10 @@ fast9_score(const uint8_t *img, int w, int x, int y, int threshold)
  * Detect keypoints: FAST-9 + 3×3 non-maximum suppression
  * ---------------------------------------------------------------------- */
 
-#define FAST_THRESHOLD 10
+#define FAST_THRESHOLD 8
 #define FAST_BORDER (3 + PATCH_HALF) /* avoid circle + patch OOB */
 #define FAST_BORDER_DETECT 4         /* FAST radius 3 + 1 for NMS only */
-#define MAX_KP 256
+#define MAX_KP 160
 #define MULTISCALE_DUP_DIST_SQ 12.25f /* 3.5px near-duplicate suppression */
 
 static int
@@ -318,21 +318,18 @@ compute_descriptor(const uint8_t *img, int w, const OrbKeypoint *kp,
  * Hamming distance between two 32-byte descriptors
  * ---------------------------------------------------------------------- */
 
-static int
+static inline int
 hamming_dist(const uint8_t *a, const uint8_t *b)
 {
-  int dist = 0;
-  for (int i = 0; i < DESC_BYTES; i++)
-    {
-      uint8_t x = a[i] ^ b[i];
-      /* Brian Kernighan bit-count */
-      while (x)
-        {
-          dist++;
-          x &= (uint8_t)(x - 1u);
-        }
-    }
-  return dist;
+  uint64_t a0, a1, a2, a3, b0, b1, b2, b3;
+  memcpy(&a0, a + 0, 8);  memcpy(&b0, b + 0, 8);
+  memcpy(&a1, a + 8, 8);  memcpy(&b1, b + 8, 8);
+  memcpy(&a2, a + 16, 8); memcpy(&b2, b + 16, 8);
+  memcpy(&a3, a + 24, 8); memcpy(&b3, b + 24, 8);
+  return __builtin_popcountll(a0 ^ b0) +
+         __builtin_popcountll(a1 ^ b1) +
+         __builtin_popcountll(a2 ^ b2) +
+         __builtin_popcountll(a3 ^ b3);
 }
 
 /* -------------------------------------------------------------------------
@@ -423,7 +420,7 @@ cross_check_filter(const SigfmImgInfo *query, const SigfmImgInfo *train, Match *
  * transform before final scoring.
  * ---------------------------------------------------------------------- */
 
-#define RANSAC_ITERATIONS 250
+#define RANSAC_ITERATIONS 300
 #define RANSAC_INLIER_THRESH 2.5f /* pixels (accounts for slight skin elasticity) */
 #define RANSAC_MIN_DIST_SQ 9.0f   /* reject sample pairs < 3 px apart */
 
@@ -752,26 +749,24 @@ estimate_transform_internal(const SigfmImgInfo *frame, const SigfmImgInfo *enrol
 }
 
 int
-sigfm_pixel_overlap_metrics(SigfmImgInfo *probe, SigfmImgInfo *enrolled,
-                            int *out_inliers, int *out_overlap,
-                            int *out_zncc_milli, int *out_agree_permille)
+sigfm_match_with_metrics(SigfmImgInfo *probe, SigfmImgInfo *enrolled,
+                         int min_inliers_for_photo,
+                         int *out_overlap, int *out_zncc_milli,
+                         int *out_agree_permille)
 {
-  if (out_inliers) *out_inliers = 0;
   if (out_overlap) *out_overlap = 0;
   if (out_zncc_milli) *out_zncc_milli = 0;
   if (out_agree_permille) *out_agree_permille = 0;
 
-  if (!probe || !enrolled || !probe->pix || !enrolled->pix ||
-      probe->width <= 0 || probe->height <= 0 ||
-      probe->width != enrolled->width || probe->height != enrolled->height)
+  if (!probe || !enrolled || probe->n_kp == 0 || enrolled->n_kp == 0)
     return 0;
 
   SigfmTransform tr = {0};
   int inliers = estimate_transform_internal(probe, enrolled, &tr);
-  if (out_inliers)
-    *out_inliers = inliers;
-  if (inliers < 2)
-    return 0;
+  if (inliers < min_inliers_for_photo || !probe->pix || !enrolled->pix ||
+      probe->width <= 0 || probe->height <= 0 ||
+      probe->width != enrolled->width || probe->height != enrolled->height)
+    return inliers;
 
   const int w = probe->width, h = probe->height;
   double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
@@ -780,10 +775,8 @@ sigfm_pixel_overlap_metrics(SigfmImgInfo *probe, SigfmImgInfo *enrolled,
   for (int y = 1; y < h - 1; y++)
     for (int x = 1; x < w - 1; x++)
       {
-        float qxf = tr.a * x + tr.b * y + tr.tx;
-        float qyf = tr.c * x + tr.d * y + tr.ty;
-        int qx = (int)lrintf(qxf);
-        int qy = (int)lrintf(qyf);
+        int qx = (int)lrintf(tr.a * x + tr.b * y + tr.tx);
+        int qy = (int)lrintf(tr.c * x + tr.d * y + tr.ty);
         if (qx < 1 || qx >= w - 1 || qy < 1 || qy >= h - 1)
           continue;
 
@@ -794,10 +787,8 @@ sigfm_pixel_overlap_metrics(SigfmImgInfo *probe, SigfmImgInfo *enrolled,
         n++;
       }
 
-  if (out_overlap)
-    *out_overlap = n;
-  if (n < 128)
-    return 0;
+  if (out_overlap) *out_overlap = n;
+  if (n < 128) return inliers;
 
   double mx = sx / n, my = sy / n;
   double vx = sxx - sx * sx / n;
@@ -810,23 +801,27 @@ sigfm_pixel_overlap_metrics(SigfmImgInfo *probe, SigfmImgInfo *enrolled,
   for (int y = 1; y < h - 1; y++)
     for (int x = 1; x < w - 1; x++)
       {
-        float qxf = tr.a * x + tr.b * y + tr.tx;
-        float qyf = tr.c * x + tr.d * y + tr.ty;
-        int qx = (int)lrintf(qxf);
-        int qy = (int)lrintf(qyf);
+        int qx = (int)lrintf(tr.a * x + tr.b * y + tr.tx);
+        int qy = (int)lrintf(tr.c * x + tr.d * y + tr.ty);
         if (qx < 1 || qx >= w - 1 || qy < 1 || qy >= h - 1)
           continue;
-        gboolean a = probe->pix[y * w + x] >= mx;
-        gboolean b = enrolled->pix[qy * w + qx] >= my;
-        if (a == b)
+        if ((probe->pix[y * w + x] >= mx) == (enrolled->pix[qy * w + qx] >= my))
           agree++;
       }
 
-  if (out_zncc_milli)
-    *out_zncc_milli = (int)lrint(zncc * 1000.0);
-  if (out_agree_permille)
-    *out_agree_permille = (int)((1000LL * agree + n / 2) / n);
-  return 1;
+  if (out_zncc_milli) *out_zncc_milli = (int)lrint(zncc * 1000.0);
+  if (out_agree_permille) *out_agree_permille = (int)((1000LL * agree + n / 2) / n);
+  return inliers;
+}
+
+int
+sigfm_pixel_overlap_metrics(SigfmImgInfo *probe, SigfmImgInfo *enrolled,
+                            int *out_inliers, int *out_overlap,
+                            int *out_zncc_milli, int *out_agree_permille)
+{
+  int inl = sigfm_match_with_metrics(probe, enrolled, 2, out_overlap, out_zncc_milli, out_agree_permille);
+  if (out_inliers) *out_inliers = inl;
+  return (inl >= 2 && (!out_overlap || *out_overlap >= 128)) ? 1 : 0;
 }
 
 /* -------------------------------------------------------------------------
@@ -976,7 +971,7 @@ zncc_shifted_u8_full(const uint8_t *a, const uint8_t *amask, const uint8_t *b,
         }
     }
   *out_overlap = n;
-  if (n < 1600)
+  if (n < 1300)
     {
       *out_zncc_milli = 0;
       *out_agree_permille = 0;
@@ -1008,18 +1003,56 @@ zncc_shifted_u8_full(const uint8_t *a, const uint8_t *amask, const uint8_t *b,
   *out_agree_permille = (int)((1000LL * agree + n / 2) / n);
 }
 
+#define NCC_COARSE_ANGLES 9
+
+struct SigfmNccProbe
+{
+  uint8_t orig[80 * 64];
+  double angles[NCC_COARSE_ANGLES];
+  float half[NCC_COARSE_ANGLES][40 * 32];
+  uint8_t hmask[NCC_COARSE_ANGLES][40 * 32];
+};
+
+SigfmNccProbe *
+sigfm_ncc_probe_create(const SigfmImgInfo *probe)
+{
+  if (!probe || !probe->pix || probe->width != 80 || probe->height != 64)
+    return NULL;
+
+  SigfmNccProbe *p = g_new0(SigfmNccProbe, 1);
+  memcpy(p->orig, probe->pix, 80 * 64);
+
+  static const double kAngles[NCC_COARSE_ANGLES] = { -24, -18, -12, -6, 0, 6, 12, 18, 24 };
+  uint8_t rot_full[80 * 64];
+  uint8_t rot_mask[80 * 64];
+
+  for (int a = 0; a < NCC_COARSE_ANGLES; a++)
+    {
+      p->angles[a] = kAngles[a];
+      rotate_u8_bilinear(p->orig, 80, 64, kAngles[a], rot_full, rot_mask);
+      downsample_2x_mask(rot_full, rot_mask, 80, 64, p->half[a], p->hmask[a]);
+    }
+  return p;
+}
+
+void
+sigfm_ncc_probe_free(SigfmNccProbe *p)
+{
+  if (!p) return;
+  memset(p, 0, sizeof(*p));
+  g_free(p);
+}
+
 int
-sigfm_direct_ncc_match(const SigfmImgInfo *probe, const SigfmImgInfo *enrolled,
-                       int *out_overlap, int *out_zncc_milli,
-                       int *out_agree_permille)
+sigfm_ncc_probe_match(const SigfmNccProbe *p, const SigfmImgInfo *enrolled,
+                      int *out_overlap, int *out_zncc_milli,
+                      int *out_agree_permille)
 {
   if (out_overlap) *out_overlap = 0;
   if (out_zncc_milli) *out_zncc_milli = 0;
   if (out_agree_permille) *out_agree_permille = 0;
 
-  if (!probe || !enrolled || !probe->pix || !enrolled->pix
-      || probe->width != 80 || probe->height != 64
-      || enrolled->width != 80 || enrolled->height != 64)
+  if (!p || !enrolled || !enrolled->pix || enrolled->width != 80 || enrolled->height != 64)
     return 0;
 
   const int w = 80, h = 64, hw = 40, hh = 32;
@@ -1027,30 +1060,22 @@ sigfm_direct_ncc_match(const SigfmImgInfo *probe, const SigfmImgInfo *enrolled,
   uint8_t enr_mask[40 * 32];
   downsample_2x_mask(enrolled->pix, NULL, w, h, enr_half, enr_mask);
 
-  static const double kCoarseAngles[9] = { -24, -18, -12, -6, 0, 6, 12, 18, 24 };
   float best_coarse = -1.0f;
   double best_ang = 0.0;
   int best_dx = 0, best_dy = 0;
 
-  uint8_t rot_full[80 * 64];
-  uint8_t rot_mask[80 * 64];
-  float prb_half[40 * 32];
-  uint8_t prb_hmask[40 * 32];
-
-  /* Coarse search on 40x32 (covers +-28 px X, +-20 px Y, +-24 deg) */
-  for (int a = 0; a < 9; a++)
+  /* Coarse search on precomputed 40x32 pyramid (+-28 px X, +-20 px Y, +-24 deg) */
+  for (int a = 0; a < NCC_COARSE_ANGLES; a++)
     {
-      rotate_u8_bilinear(probe->pix, w, h, kCoarseAngles[a], rot_full, rot_mask);
-      downsample_2x_mask(rot_full, rot_mask, w, h, prb_half, prb_hmask);
       for (int dy = -10; dy <= 10; dy += 2)
         {
           for (int dx = -14; dx <= 14; dx += 2)
             {
-              float z = zncc_shifted_f32(prb_half, prb_hmask, enr_half, hw, hh, dx, dy, 450);
+              float z = zncc_shifted_f32(p->half[a], p->hmask[a], enr_half, hw, hh, dx, dy, 360);
               if (z > best_coarse)
                 {
                   best_coarse = z;
-                  best_ang = kCoarseAngles[a];
+                  best_ang = p->angles[a];
                   best_dx = dx;
                   best_dy = dy;
                 }
@@ -1058,20 +1083,23 @@ sigfm_direct_ncc_match(const SigfmImgInfo *probe, const SigfmImgInfo *enrolled,
         }
     }
 
-  if (best_coarse < 0.22f)
+  if (best_coarse < 0.28f)
     return 0;
 
-  /* Fine refinement on full 80x64 around the coarse peak (+-3 deg, +-3 px) */
+  /* Fine refinement on full 80x64 around coarse peak (+-3 deg, +-2 px) */
+  uint8_t rot_full[80 * 64];
+  uint8_t rot_mask[80 * 64];
   int best_ovl = 0, best_zncc = 0, best_agr = 0;
+
   for (int da = -3; da <= 3; da += 3)
     {
       double ang = best_ang + (double)da;
-      rotate_u8_bilinear(probe->pix, w, h, ang, rot_full, rot_mask);
+      rotate_u8_bilinear(p->orig, w, h, ang, rot_full, rot_mask);
       int cx = best_dx * 2;
       int cy = best_dy * 2;
-      for (int dy = cy - 3; dy <= cy + 3; dy++)
+      for (int dy = cy - 2; dy <= cy + 2; dy++)
         {
-          for (int dx = cx - 3; dx <= cx + 3; dx++)
+          for (int dx = cx - 2; dx <= cx + 2; dx++)
             {
               int ovl = 0, zncc = 0, agr = 0;
               zncc_shifted_u8_full(rot_full, rot_mask, enrolled->pix, w, h, dx, dy,
@@ -1089,7 +1117,19 @@ sigfm_direct_ncc_match(const SigfmImgInfo *probe, const SigfmImgInfo *enrolled,
   if (out_overlap) *out_overlap = best_ovl;
   if (out_zncc_milli) *out_zncc_milli = best_zncc;
   if (out_agree_permille) *out_agree_permille = best_agr;
-  return best_ovl >= 1600 ? 1 : 0;
+  return best_ovl >= 1300 ? 1 : 0;
+}
+
+int
+sigfm_direct_ncc_match(const SigfmImgInfo *probe, const SigfmImgInfo *enrolled,
+                       int *out_overlap, int *out_zncc_milli,
+                       int *out_agree_permille)
+{
+  SigfmNccProbe *p = sigfm_ncc_probe_create(probe);
+  if (!p) return 0;
+  int ok = sigfm_ncc_probe_match(p, enrolled, out_overlap, out_zncc_milli, out_agree_permille);
+  sigfm_ncc_probe_free(p);
+  return ok;
 }
 
 /* -------------------------------------------------------------------------
@@ -1395,7 +1435,7 @@ sigfm_deserialize_binary(const unsigned char *bytes, int len)
   int n_kp = (int)read_u32_le(bytes + 8);
   int width = (int)read_u32_le(bytes + 12);
   int height = (int)read_u32_le(bytes + 16);
-  if (n_kp <= 0 || n_kp > MAX_KP || width <= 0 || height <= 0 ||
+  if (n_kp <= 0 || n_kp > 512 || width <= 0 || height <= 0 ||
       width > 512 || height > 512)
     return NULL;
 
