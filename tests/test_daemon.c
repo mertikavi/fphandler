@@ -75,7 +75,7 @@ int main(void) {
     assert(fp_client_call(sock, FP_OP_VERIFY, me, 10000, NULL, NULL) == FP_ERROR);
     assert(fp_now_ms() - t0 < 500);
 
-    fp_server_config_t cfg = { sock, dir, { s_open, s_capture, NULL, s_lift, s_close, NULL, NULL, NULL, NULL }, &g_stop };
+    fp_server_config_t cfg = { sock, dir, { s_open, s_capture, NULL, s_lift, s_close, NULL, NULL, NULL, NULL }, &g_stop, false };
     pthread_t t;
     assert(pthread_create(&t, NULL, run, &cfg) == 0);
     for (int i = 0; i < 100 && fp_client_call(sock, FP_OP_PING, "", 500, NULL, NULL) != FP_OK; i++)
@@ -110,6 +110,10 @@ int main(void) {
     fp_template_free(&tpl2);
 
     g_mode = GOOD;
+    assert(fp_client_call(sock, FP_OP_PREWARM, me, 2000, NULL, NULL) == FP_OK);
+    assert(g_open == 1);
+    assert(fp_client_call(sock, FP_OP_RELEASE, me, 2000, NULL, NULL) == FP_OK);
+    assert(g_open == 0);
     assert(fp_client_call(sock, FP_OP_VERIFY, me, 2000, NULL, finger) == FP_OK);
     assert(strcmp(finger, "right-index") == 0);
     if (getuid() != 0)

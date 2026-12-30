@@ -51,6 +51,7 @@ add_executable(fphandler
 )
 target_link_libraries(fphandler PRIVATE
     fphandler_hal
+    fphandler_ipc
 )
 target_compile_options(fphandler PRIVATE -O2 -Wall -Wextra)
 

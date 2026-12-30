@@ -20,6 +20,8 @@ enum {
     FP_OP_ENROLL    = 6,
     FP_OP_HID_TYPE  = 7,
     FP_OP_HID_BLINK = 8,
+    FP_OP_PREWARM   = 9,
+    FP_OP_RELEASE   = 10,
 };
 
 typedef enum {

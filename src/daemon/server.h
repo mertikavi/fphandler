@@ -27,6 +27,7 @@ typedef struct {
     const char *store_dir;   /* NULL = default */
     fp_sensor_ops_t sensor;
     volatile bool *stop;
+    bool auto_prewarm;       /* Keep sensor warm across idle & auto-reopen after S3 wake */
 } fp_server_config_t;
 
 /* Serve until *stop. Returns 0 on clean stop, -1 if the socket can't be set up. */

@@ -370,9 +370,9 @@ static uint8_t *exec_cmd(gx51_session_t *s, const uint8_t *pkt, size_t pkt_len,
 
 static bool hard_reset(gx51_session_t *s) {
     if (fp_spi_set_reset(s->spi, true) != 0) return false;
-    usleep(250000);
+    usleep(100000);
     if (fp_spi_set_reset(s->spi, false) != 0) return false;
-    usleep(500000);
+    usleep(350000);
     wait_irq_low(s, 500);
     return true;
 }
@@ -531,7 +531,7 @@ static bool pre_tls_init_once(gx51_session_t *s) {
     if (!upload_config_256(s)) return false;
     if (!set_dac_registers(s)) return false;
 
-    usleep(200000);
+    usleep(80000);
     s->spi_speed_hz = GX51_SPI_SPEED_HZ;
     return true;
 }
@@ -895,7 +895,7 @@ static bool tls_start_handshake(gx51_session_t *s) {
     s->bio_rd_len = 0;
 
     /* Mandatory post-TLS confirm: cmd 0xD4 */
-    usleep(100000);
+    usleep(50000);
     static const uint8_t d4_pkt[] = { 0xD4, 0x03, 0x00, 0x00, 0x00, 0xD3 };
     uint8_t *ack = exec_cmd(s, d4_pkt, sizeof(d4_pkt), true, 0xFFu, 1500, NULL, "post-tls-d4");
     if (!ack) {
@@ -986,11 +986,11 @@ static void capture_nav_dummy(gx51_session_t *s) {
     uint8_t *resp = exec_cmd(s, pkt, plen, true, 0xFFu, 1000, NULL, "nav");
     free(pkt);
     free(resp);
-    usleep(50000);
-    if (wait_irq_high(s, 300)) {
+    usleep(30000);
+    if (wait_irq_high(s, 150)) {
         size_t rlen = 0;
         free(spi_read_packet_budget(s, NULL, &rlen, 100));
-        wait_irq_low(s, 300);
+        wait_irq_low(s, 200);
     }
 }
 

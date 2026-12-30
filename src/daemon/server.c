@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach_time.h>
 #include <poll.h>
 #include <pthread.h>
 #include <pwd.h>
@@ -27,7 +28,7 @@
 #define LOCKOUT_FAILURES   5
 #define LOCKOUT_MS         (60u * 1000u)
 #define HID_TOKEN_VALID_MS 5000u
-#define WARM_IDLE_MS       45000u
+#define PSK_CACHE_PATH     "/var/db/fphandler/sensor.psk"
 
 /* Requests are handled one at a time on the accept thread, so no locking. The
  * lockout is global: one sensor, and usernames must not multiply attempts. */
@@ -38,7 +39,17 @@ static struct {
     uid_t verified_uid;
     void *warm_session;
     uint64_t warm_last_used;
+    uint64_t prewarm_at_ms;
 } g_guard;
+
+static uint64_t sleep_time_total_ms(void) {
+    static mach_timebase_info_data_t tb = {0, 0};
+    if (tb.denom == 0) mach_timebase_info(&tb);
+    uint64_t cont = mach_continuous_time();
+    uint64_t abst = mach_absolute_time();
+    uint64_t diff = (cont > abst) ? (cont - abst) : 0;
+    return (uint64_t)(((__uint128_t)diff * tb.numer) / ((__uint128_t)tb.denom * 1000000u));
+}
 
 static void warm_close(const fp_server_config_t *cfg) {
     if (g_guard.warm_session) {
@@ -383,6 +394,9 @@ static fp_status_t enroll_stream(const fp_server_config_t *cfg, int fd,
     }
 
     cfg->sensor.close(s);
+    if (cfg->auto_prewarm && access(PSK_CACHE_PATH, R_OK) == 0) {
+        g_guard.prewarm_at_ms = fp_now_ms() + 500u;
+    }
 
     if (tpl.view_count == target_views && !*cancel) {
         if (fp_store_save(cfg->store_dir, user, &tpl)) {
@@ -464,6 +478,21 @@ static void serve_client(const fp_server_config_t *cfg, int fd) {
                 pthread_join(t, NULL);
             }
         }
+    } else if (req.op == FP_OP_PREWARM) {
+        if (!peer_may_act_for(fd, req.user)) {
+            resp.status = FP_DENIED;
+        } else {
+            g_guard.prewarm_at_ms = 0;
+            resp.status = warm_acquire(cfg) ? FP_OK : FP_ERROR;
+        }
+    } else if (req.op == FP_OP_RELEASE) {
+        if (!peer_may_act_for(fd, req.user)) {
+            resp.status = FP_DENIED;
+        } else {
+            g_guard.prewarm_at_ms = 0;
+            warm_close(cfg);
+            resp.status = FP_OK;
+        }
     } else if (req.op == FP_OP_HID_BLINK) {
         if (!peer_may_act_for(fd, req.user)) {
             resp.status = FP_DENIED;
@@ -534,10 +563,38 @@ int fp_server_run(const fp_server_config_t *cfg) {
         return -1;
     }
 
+    uint64_t last_sleep_ms = sleep_time_total_ms();
+    if (cfg->auto_prewarm && access(PSK_CACHE_PATH, R_OK) == 0) {
+        g_guard.prewarm_at_ms = fp_now_ms() + 1000u;
+    }
+
     while (!*cfg->stop) {
-        if (g_guard.warm_session && fp_now_ms() - g_guard.warm_last_used >= WARM_IDLE_MS) {
+        uint64_t cur_sleep_ms = sleep_time_total_ms();
+        if (cur_sleep_ms > last_sleep_ms && cur_sleep_ms - last_sleep_ms >= 2000u) {
+            fprintf(stderr, "fphandlerd: wake from sleep detected (+%llu ms), re-warming sensor\n",
+                    cur_sleep_ms - last_sleep_ms);
+            fflush(stderr);
             warm_close(cfg);
+            if (cfg->auto_prewarm && access(PSK_CACHE_PATH, R_OK) == 0) {
+                g_guard.prewarm_at_ms = fp_now_ms() + 300u;
+            }
         }
+        last_sleep_ms = cur_sleep_ms;
+
+        if (g_guard.prewarm_at_ms && fp_now_ms() >= g_guard.prewarm_at_ms) {
+            g_guard.prewarm_at_ms = 0;
+            if (!g_guard.warm_session) {
+                uint64_t t0 = fp_now_ms();
+                if (warm_acquire(cfg)) {
+                    fprintf(stderr, "fphandlerd: sensor pre-warmed and ready (%llu ms)\n",
+                            fp_now_ms() - t0);
+                } else {
+                    fprintf(stderr, "fphandlerd: sensor pre-warm failed\n");
+                }
+                fflush(stderr);
+            }
+        }
+
         struct pollfd p = { .fd = ls, .events = POLLIN };
         if (poll(&p, 1, 200) <= 0) continue;
         int fd = accept(ls, NULL, NULL);

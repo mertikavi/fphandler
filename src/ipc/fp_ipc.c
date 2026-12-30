@@ -23,7 +23,7 @@ bool fp_read_full(int fd, void *buf, size_t len, uint64_t deadline_ms,
         if ((cancel && *cancel) || now >= deadline_ms) return false;
         uint64_t left = deadline_ms - now;
         struct pollfd p = { .fd = fd, .events = POLLIN };
-        int r = poll(&p, 1, left > 200 ? 200 : (int)left);
+        int r = poll(&p, 1, left > 30 ? 30 : (int)left);
         if (r < 0 && errno != EINTR) return false;
         if (r <= 0) continue;
         ssize_t n = read(fd, (char *)buf + done, len - done);

@@ -25,6 +25,8 @@ private enum FpOp: UInt32 {
     case enroll   = 6
     case hidType  = 7
     case hidBlink = 8
+    case prewarm  = 9
+    case release  = 10
 }
 
 private enum FpStatus: UInt32 {
@@ -844,6 +846,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                         name: NSWorkspace.screensDidSleepNotification, object: nil)
         wnc.addObserver(self, selector: #selector(onScreensDidWake),
                         name: NSWorkspace.screensDidWakeNotification, object: nil)
+        wnc.addObserver(self, selector: #selector(onSystemWillSleep),
+                        name: NSWorkspace.willSleepNotification, object: nil)
+        wnc.addObserver(self, selector: #selector(onSystemDidWake),
+                        name: NSWorkspace.didWakeNotification, object: nil)
     }
 
     @objc private func onScreenLocked() {
@@ -854,7 +860,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 cachedLockHidPairs = HidLayoutMapper.encodePassword(pw)
                 fputs("FphandlerUI: screenLocked hidPairs=\((cachedLockHidPairs?.count ?? 0) / 2)\n", stderr)
                 fflush(stderr)
-                startLockScreenLoop(initialDelaySec: 0.45)
+                startLockScreenLoop(initialDelaySec: 0.15)
             } else {
                 fputs("FphandlerUI: screenLocked but no Keychain password saved\n", stderr)
                 fflush(stderr)
@@ -879,7 +885,25 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func onScreensDidWake() {
         screenAsleep = false
         if screenLocked && autoUnlockEnabled && cachedLockPassword != nil {
-            startLockScreenLoop(initialDelaySec: 0.8)
+            startLockScreenLoop(initialDelaySec: 0.30)
+        }
+    }
+
+    @objc private func onSystemWillSleep() {
+        screenAsleep = true
+        activeCall?.cancel()
+        workQueue.async { [weak self] in
+            guard let self = self else { return }
+            _ = CancellableIpcCall().call(op: .release, user: self.currentUser, timeoutMs: 1000)
+        }
+    }
+
+    @objc private func onSystemDidWake() {
+        workQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self = self else { return }
+            if !self.screenLocked && !self.isVerifying && !self.isEnrolling {
+                _ = CancellableIpcCall().call(op: .prewarm, user: self.currentUser, timeoutMs: 5000)
+            }
         }
     }
 

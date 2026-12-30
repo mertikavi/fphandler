@@ -4,6 +4,7 @@
 #include "hal/gx51_wb.h"
 #include "hal/gxfp_spi_io.h"
 #include "hal/usb_probe.h"
+#include "ipc/fp_ipc.h"
 #include "matcher/sigfm.h"
 #include "storage/template_store.h"
 
@@ -340,12 +341,15 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(argv[1], "spi-probe") == 0) {
+        (void)fp_client_call(FP_SOCKET_PATH, FP_OP_RELEASE, "", 500, NULL, NULL);
         return fp_spi_probe_first_contact(verbose) == 0 ? 0 : 1;
     }
     if (strcmp(argv[1], "psk-status") == 0) {
+        (void)fp_client_call(FP_SOCKET_PATH, FP_OP_RELEASE, "", 500, NULL, NULL);
         return gx51_psk_status(NULL, verbose) == 0 ? 0 : 1;
     }
     if (strcmp(argv[1], "pair") == 0) {
+        (void)fp_client_call(FP_SOCKET_PATH, FP_OP_RELEASE, "", 500, NULL, NULL);
         /* This firmware cannot be re-keyed; "pair" re-reads the sensor's own
          * factory key from flash and caches it. It never writes the sensor, so
          * no confirmation is needed. --replace-sensor-key is accepted but is a
@@ -360,9 +364,11 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(argv[1], "init-test") == 0) {
+        (void)fp_client_call(FP_SOCKET_PATH, FP_OP_RELEASE, "", 500, NULL, NULL);
         return cmd_init_test(verbose);
     }
     if (strcmp(argv[1], "enroll") == 0) {
+        (void)fp_client_call(FP_SOCKET_PATH, FP_OP_RELEASE, "", 500, NULL, NULL);
         const char *finger = "right-index";
         size_t views = 12;
         for (int i = 2; i < argc; i++) {
@@ -375,6 +381,7 @@ int main(int argc, char **argv) {
         return cmd_enroll(finger, views, verbose);
     }
     if (strcmp(argv[1], "verify") == 0) {
+        (void)fp_client_call(FP_SOCKET_PATH, FP_OP_RELEASE, "", 500, NULL, NULL);
         uint32_t timeout_sec = 10;
         for (int i = 2; i < argc; i++) {
             if (argv[i][0] != '-') {
@@ -384,6 +391,7 @@ int main(int argc, char **argv) {
         return cmd_verify(timeout_sec ? timeout_sec : 10, verbose);
     }
     if (strcmp(argv[1], "bench") == 0) {
+        (void)fp_client_call(FP_SOCKET_PATH, FP_OP_RELEASE, "", 500, NULL, NULL);
         int rounds = 5;
         for (int i = 2; i < argc; i++) {
             if (argv[i][0] != '-') {

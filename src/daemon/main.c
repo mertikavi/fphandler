@@ -145,6 +145,7 @@ int main(void) {
                     sensor_hid_type, sensor_hid_blink,
                     sensor_set_touch_led, sensor_clear_touch_led },
         .stop = &g_stop,
+        .auto_prewarm = true,
     };
     return fp_server_run(&cfg) == 0 ? 0 : 1;
 }
