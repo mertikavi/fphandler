@@ -41,6 +41,10 @@ void gx51_session_close(gx51_session_t *s);
 
 void gx51_session_get_info(const gx51_session_t *s, gx51_session_info_t *out);
 
+/* Optional callback fired immediately when finger contact is detected, before image readout. */
+typedef void (*gx51_touch_cb_t)(void *ctx);
+void gx51_session_set_touch_callback(gx51_session_t *s, gx51_touch_cb_t cb, void *ctx);
+
 /* Refresh T0 dark background frame (call when finger is NOT touching sensor). */
 bool gx51_session_refresh_baseline(gx51_session_t *s);
 

@@ -23,6 +23,7 @@
 
 #define MAX_TIMEOUT_MS     30000u
 #define TRIES_PER_CALL     1
+#define HOLD_BURST_MAX     4   /* Up to 4 rapid frames while finger stays pressed (wet/partial prints) */
 #define LOCKOUT_FAILURES   5
 #define LOCKOUT_MS         (60u * 1000u)
 #define HID_TOKEN_VALID_MS 5000u
@@ -100,7 +101,9 @@ static bool peer_may_act_for(int fd, const char *user) {
 }
 
 static fp_status_t verify(const fp_server_config_t *cfg, const char *user,
-                          uint32_t timeout_ms, volatile bool *cancel, char finger[64]) {
+                          uint32_t raw_timeout_ms, volatile bool *cancel, char finger[64]) {
+    bool use_led = (raw_timeout_ms & FP_VERIFY_FLAG_LED) != 0;
+    uint32_t timeout_ms = raw_timeout_ms & ~FP_VERIFY_FLAG_LED;
     uint64_t start = fp_now_ms();
     uint64_t deadline = start + (timeout_ms > MAX_TIMEOUT_MS ? MAX_TIMEOUT_MS : timeout_ms);
     if (start < g_guard.locked_until) return FP_LOCKED_OUT;
@@ -114,6 +117,8 @@ static fp_status_t verify(const fp_server_config_t *cfg, const char *user,
         fflush(stderr);
         return FP_ERROR;
     }
+
+    if (cfg->sensor.set_touch_led) cfg->sensor.set_touch_led(s, use_led);
 
     fp_status_t st = FP_NO_MATCH;
     for (int attempt = 0; attempt < TRIES_PER_CALL; attempt++) {
@@ -132,6 +137,7 @@ static fp_status_t verify(const fp_server_config_t *cfg, const char *user,
                 st = FP_ERROR;
                 break;
             }
+            if (cfg->sensor.set_touch_led) cfg->sensor.set_touch_led(s, use_led);
             now = fp_now_ms();
             if (now >= deadline) {
                 st = FP_TIMEOUT;
@@ -149,43 +155,83 @@ static fp_status_t verify(const fp_server_config_t *cfg, const char *user,
         }
 
         uint64_t t_match = fp_now_ms();
+        uint8_t prev_gray[GX51_IMG_PIXELS];
+        memcpy(prev_gray, gray, sizeof(prev_gray));
+
         SigfmImgInfo *probe = sigfm_extract(gray, (int)GX51_IMG_WIDTH, (int)GX51_IMG_HEIGHT);
         int probe_kps = probe ? sigfm_keypoints_count(probe) : 0;
         fp_match_metrics_t m = {0};
         bool ok = probe && fp_store_verify_probe_ex(cfg->store_dir, user, probe,
                                                     FP_MATCH_THRESHOLD, finger, &m);
-        memset(gray, 0, sizeof(gray));
+        int frames_used = 1;
 
-        /* Smart in-touch retry: only take a quick second frame if the first scan was
-         * low quality (finger still settling) or nearly matched geometrically. */
-        if (!ok && !*cancel && (probe_kps < 85 || (m.inliers >= 4 && m.zncc_milli >= 550)) &&
-            cfg->sensor.capture_if_present &&
-            cfg->sensor.capture_if_present(s, gray) == 0) {
-            SigfmImgInfo *probe2 = sigfm_extract(gray, (int)GX51_IMG_WIDTH, (int)GX51_IMG_HEIGHT);
-            memset(gray, 0, sizeof(gray));
-            if (probe2) {
+        /* Hold-to-read burst (phone-style): while the finger stays resting on the
+         * sensor, keep trying up to HOLD_BURST_MAX frames + 2-frame temporal blend
+         * (clears wet-finger moisture noise). Stops IMMEDIATELY on match or lift! */
+        for (int b = 1; !ok && !*cancel && b < HOLD_BURST_MAX && cfg->sensor.capture_if_present; b++) {
+            uint8_t next_gray[GX51_IMG_PIXELS];
+            if (cfg->sensor.capture_if_present(s, next_gray) != 0) {
+                break; /* Finger lifted: return NO_MATCH immediately */
+            }
+            frames_used++;
+
+            /* Try the fresh frame first */
+            SigfmImgInfo *p2 = sigfm_extract(next_gray, (int)GX51_IMG_WIDTH, (int)GX51_IMG_HEIGHT);
+            if (p2) {
                 fp_match_metrics_t m2 = {0};
-                char finger2[64] = {0};
-                bool ok2 = fp_store_verify_probe_ex(cfg->store_dir, user, probe2,
-                                                    FP_MATCH_THRESHOLD, finger2, &m2);
-                if (ok2 || m2.zncc_milli > m.zncc_milli) {
+                char f2[64] = {0};
+                bool ok2 = fp_store_verify_probe_ex(cfg->store_dir, user, p2,
+                                                    FP_MATCH_THRESHOLD, f2, &m2);
+                if (ok2 || m2.inliers > m.inliers ||
+                    (m2.inliers == m.inliers && m2.zncc_milli > m.zncc_milli)) {
                     if (probe) sigfm_free_info(probe);
-                    probe = probe2;
-                    probe_kps = sigfm_keypoints_count(probe2);
+                    probe = p2;
+                    probe_kps = sigfm_keypoints_count(p2);
                     m = m2;
                     ok = ok2;
-                    if (ok2) strlcpy(finger, finger2, 64);
+                    if (ok2) strlcpy(finger, f2, 64);
                 } else {
-                    sigfm_free_info(probe2);
+                    sigfm_free_info(p2);
                 }
             }
+
+            /* If still no match, try a temporal 2-frame average (helps wet/noisy ridges) */
+            if (!ok && !*cancel) {
+                uint8_t blend[GX51_IMG_PIXELS];
+                for (size_t i = 0; i < GX51_IMG_PIXELS; i++) {
+                    blend[i] = (uint8_t)(((unsigned)prev_gray[i] + (unsigned)next_gray[i]) >> 1);
+                }
+                SigfmImgInfo *pb = sigfm_extract(blend, (int)GX51_IMG_WIDTH, (int)GX51_IMG_HEIGHT);
+                memset(blend, 0, sizeof(blend));
+                if (pb) {
+                    fp_match_metrics_t mb = {0};
+                    char fb[64] = {0};
+                    bool okb = fp_store_verify_probe_ex(cfg->store_dir, user, pb,
+                                                        FP_MATCH_THRESHOLD, fb, &mb);
+                    if (okb || mb.inliers > m.inliers ||
+                        (mb.inliers == m.inliers && mb.zncc_milli > m.zncc_milli)) {
+                        if (probe) sigfm_free_info(probe);
+                        probe = pb;
+                        probe_kps = sigfm_keypoints_count(pb);
+                        m = mb;
+                        ok = okb;
+                        if (okb) strlcpy(finger, fb, 64);
+                    } else {
+                        sigfm_free_info(pb);
+                    }
+                }
+            }
+            memcpy(prev_gray, next_gray, sizeof(prev_gray));
+            memset(next_gray, 0, sizeof(next_gray));
         }
+        memset(gray, 0, sizeof(gray));
+        memset(prev_gray, 0, sizeof(prev_gray));
         uint64_t match_ms = fp_now_ms() - t_match;
 
         const char *via = !ok ? "-" : m.direct_ncc_pass ? "ncc" : m.photometric_pass ? "photo" : "ransac";
-        fprintf(stderr, "fphandlerd: verify user=%s result=%s via=%s finger=%s "
+        fprintf(stderr, "fphandlerd: verify user=%s result=%s via=%s frames=%d finger=%s "
                         "kps=%d inliers=%d zncc=%.3f overlap=%d agree=%.1f%% match_ms=%llu\n",
-                user, ok ? "MATCH" : "NO_MATCH", via,
+                user, ok ? "MATCH" : "NO_MATCH", via, frames_used,
                 ok ? finger : "-", probe_kps, m.inliers, m.zncc_milli / 1000.0,
                 m.overlap, m.agree_permille / 10.0, match_ms);
         fflush(stderr);
@@ -215,6 +261,18 @@ static fp_status_t verify(const fp_server_config_t *cfg, const char *user,
             break;
         }
         if (attempt + 1 < TRIES_PER_CALL) cfg->sensor.wait_lift(s, 2000);
+    }
+    if (cfg->sensor.set_touch_led && g_guard.warm_session) {
+        cfg->sensor.set_touch_led(g_guard.warm_session, false);
+    }
+    if (cfg->sensor.clear_touch_led) {
+        int code = 0;
+        if (use_led) {
+            if (st == FP_OK) code = 1;
+            else if (st == FP_NO_MATCH) code = 2;
+            else if (st == FP_LOCKED_OUT) code = 3;
+        }
+        cfg->sensor.clear_touch_led(code);
     }
     if (g_guard.warm_session) {
         g_guard.warm_last_used = fp_now_ms();

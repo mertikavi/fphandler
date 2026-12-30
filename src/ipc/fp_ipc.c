@@ -64,10 +64,11 @@ fp_status_t fp_client_call_arg(const char *socket_path, uint32_t op, const char 
 
     fp_status_t st = FP_ERROR;
     fp_response_t resp;
+    uint32_t real_timeout = timeout_ms & ~FP_VERIFY_FLAG_LED;
     /* The daemon enforces timeout_ms; the margin only covers a hung daemon. */
     if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0 &&
         fp_write_full(fd, &req, sizeof(req)) &&
-        fp_read_full(fd, &resp, sizeof(resp), fp_now_ms() + timeout_ms + 2000, cancel) &&
+        fp_read_full(fd, &resp, sizeof(resp), fp_now_ms() + real_timeout + 2000, cancel) &&
         resp.magic == FP_IPC_MAGIC && resp.status <= FP_ERROR) {
         st = (fp_status_t)resp.status;
         if (finger_out) {

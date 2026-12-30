@@ -2,8 +2,11 @@
 /* fphandlerd: root LaunchDaemon that verifies fingerprints for local clients.
  * A sensor session is opened per request, so nothing goes stale across sleep. */
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <unistd.h>
+
+extern char **environ;
 
 #include "daemon/server.h"
 #include "hal/gx51_session.h"
@@ -78,6 +81,54 @@ static bool sensor_hid_blink(uint32_t pattern) {
     return fp_hid_blink_caps(2, 85u, 65u);
 }
 
+static bool g_touch_led_active = false;
+static bool g_touch_led_prev_caps = false;
+
+static void play_sound_async(const char *path, const char *volume) {
+    char *argv[] = { "/usr/bin/afplay", "-v", (char *)volume, (char *)path, NULL };
+    pid_t pid = 0;
+    (void)posix_spawn(&pid, "/usr/bin/afplay", NULL, NULL, argv, environ);
+}
+
+static void on_finger_touch_led(void *ctx) {
+    (void)ctx;
+    if (!g_touch_led_active) {
+        /* Instant tactile feedback: light Caps Lock LED + crisp soft touch click */
+        play_sound_async("/System/Library/Sounds/Tink.aiff", "0.55");
+        bool prev = false;
+        if (fp_hid_set_caps_lock(true, &prev)) {
+            g_touch_led_prev_caps = prev;
+            if (prev) (void)fp_hid_set_caps_lock(false, NULL);
+            g_touch_led_active = true;
+        }
+    }
+}
+
+static void sensor_set_touch_led(void *s, bool enable) {
+    gx51_session_set_touch_callback(s, enable ? on_finger_touch_led : NULL, NULL);
+}
+
+static void sensor_clear_touch_led(int result_code) {
+    if (g_touch_led_active) {
+        (void)fp_hid_set_caps_lock(g_touch_led_prev_caps, NULL);
+        g_touch_led_active = false;
+    }
+    if (result_code == 1) {
+        /* MATCH: crisp approval sound immediately (do not delay unlock) */
+        play_sound_async("/System/Library/Sounds/Pop.aiff", "0.85");
+    } else if (result_code == 2) {
+        /* NO_MATCH: subtle error sound + 2 quick Caps Lock blinks */
+        play_sound_async("/System/Library/Sounds/Basso.aiff", "0.75");
+        usleep(45000);
+        (void)fp_hid_blink_caps(2, 85u, 65u);
+    } else if (result_code == 3) {
+        /* LOCKED_OUT: error sound + 3 longer Caps Lock blinks */
+        play_sound_async("/System/Library/Sounds/Basso.aiff", "0.85");
+        usleep(45000);
+        (void)fp_hid_blink_caps(3, 150u, 90u);
+    }
+}
+
 int main(void) {
     if (geteuid() != 0) {
         fprintf(stderr, "fphandlerd must run as root\n");
@@ -85,12 +136,14 @@ int main(void) {
     }
     signal(SIGTERM, on_term);
     signal(SIGINT, on_term);
+    signal(SIGCHLD, SIG_IGN);
 
     fp_server_config_t cfg = {
         .socket_path = FP_SOCKET_PATH,
         .sensor = { sensor_open, sensor_capture, sensor_capture_if_present,
                     sensor_wait_lift, sensor_close,
-                    sensor_hid_type, sensor_hid_blink },
+                    sensor_hid_type, sensor_hid_blink,
+                    sensor_set_touch_led, sensor_clear_touch_led },
         .stop = &g_stop,
     };
     return fp_server_run(&cfg) == 0 ? 0 : 1;

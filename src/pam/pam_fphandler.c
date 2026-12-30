@@ -51,7 +51,8 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
         static const char msg[] = "\rTouch the fingerprint sensor (Ctrl+C for password)... ";
         (void)write(tty_fd, msg, sizeof(msg) - 1);
     }
-    fp_status_t st = fp_client_call(FP_SOCKET_PATH, FP_OP_VERIFY, user, VERIFY_TIMEOUT_MS,
+    fp_status_t st = fp_client_call(FP_SOCKET_PATH, FP_OP_VERIFY, user,
+                                    VERIFY_TIMEOUT_MS | FP_VERIFY_FLAG_LED,
                                     &g_interrupted, NULL);
     if (tty_fd >= 0) {
         static const char clr[] = "\r\033[K";

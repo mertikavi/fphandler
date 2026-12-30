@@ -18,6 +18,8 @@ typedef struct {
     void (*close)(void *s);
     bool (*hid_type)(const uint8_t *pairs, size_t key_count, bool wake_shift);
     bool (*hid_blink)(uint32_t pattern);
+    void (*set_touch_led)(void *s, bool enable);
+    void (*clear_touch_led)(int result_code); /* 0=cancel/timeout, 1=match, 2=no_match, 3=locked */
 } fp_sensor_ops_t;
 
 typedef struct {

@@ -75,6 +75,9 @@ struct gx51_session {
     bool fdt_baseline_valid;
     uint8_t fdt_down_regs[12];
     uint16_t t0_baseline[GX51_IMG_PIXELS];
+
+    gx51_touch_cb_t touch_cb;
+    void *touch_ctx;
 };
 
 static const uint8_t kDefaultFdtDownRegs[12] = {
@@ -1256,6 +1259,12 @@ void gx51_session_get_info(const gx51_session_t *s, gx51_session_info_t *out) {
     *out = s->info;
 }
 
+void gx51_session_set_touch_callback(gx51_session_t *s, gx51_touch_cb_t cb, void *ctx) {
+    if (!s) return;
+    s->touch_cb = cb;
+    s->touch_ctx = ctx;
+}
+
 int gx51_session_capture_immediate(gx51_session_t *s, uint8_t out_gray[GX51_IMG_PIXELS]) {
     if (!s || !s->info.tls_active || !out_gray) return -1;
     uint16_t raw[GX51_IMG_PIXELS];
@@ -1276,7 +1285,7 @@ int gx51_session_capture_if_present(gx51_session_t *s, uint8_t out_gray[GX51_IMG
     if (!fdt_manual_read(s, &tf, sample) || (tf & 0x3Fu) == 0) {
         return 1; /* Finger already lifted */
     }
-    usleep(35000);
+    usleep(25000);
     uint16_t raw[GX51_IMG_PIXELS];
     if (!capture_raw_frame(s, 0x20u, raw) || !gx51_image_raw_has_signal(raw)) {
         return -2;
@@ -1297,6 +1306,7 @@ int gx51_session_capture_finger(gx51_session_t *s,
     uint16_t init_sample[6] = {0};
     if (fdt_manual_read(s, &init_tf, init_sample) && (init_tf & 0x3Fu) != 0) {
         if (s->verbose) printf("gx51: finger already present (touchflag=0x%02x)\n", init_tf);
+        if (s->touch_cb) s->touch_cb(s->touch_ctx);
         usleep(55000);
         uint16_t raw[GX51_IMG_PIXELS];
         if (!capture_raw_frame(s, 0x20u, raw) || !gx51_image_raw_has_signal(raw)) {
@@ -1349,6 +1359,7 @@ int gx51_session_capture_finger(gx51_session_t *s,
             free(rpkt);
             if ((tf & 0x3Fu) != 0) {
                 if (s->verbose) printf("gx51: finger down detected (touchflag=0x%02x)\n", tf);
+                if (s->touch_cb) s->touch_cb(s->touch_ctx);
                 /* Allow finger pad ~55 ms to settle flat onto the capacitive array */
                 usleep(55000);
                 return gx51_session_capture_immediate(s, out_gray);

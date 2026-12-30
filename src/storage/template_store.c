@@ -180,13 +180,17 @@ size_t fp_store_list(const char *base_dir, const char *user,
 }
 
 static bool strict_geometric_photo_pass(int inliers, int ovl, int zncc, int agree) {
-    /* Require genuine geometric keypoint alignment (inliers >= 5) PLUS strong
-     * aligned ridge correlation. Impostors stay <= 4 inliers and <= 0.56 ZNCC. */
+    /* ALWAYS require both geometric RANSAC alignment AND aligned ridge ZNCC.
+     * Never bypass ZNCC on high inliers (blocks any tx=0,ty=0 fixed-pattern match).
+     * Calibrated on BOHB-WAX9: impostors stay <=0.36-0.51, genuine hits 0.66-0.95. */
+    if (inliers >= 12) {
+        return (ovl >= 1400 && zncc >= 620 && agree >= 750);
+    }
     if (inliers >= 6) {
-        return (ovl >= 1500 && zncc >= 700 && agree >= 780);
+        return (ovl >= 1500 && zncc >= 660 && agree >= 765);
     }
     if (inliers == 5) {
-        return (ovl >= 1800 && zncc >= 740 && agree >= 800);
+        return (ovl >= 1600 && zncc >= 700 && agree >= 780);
     }
     return false;
 }
@@ -228,7 +232,8 @@ bool fp_store_verify_probe_ex(const char *base_dir, const char *user,
                 int inl = sigfm_match_with_metrics(cand, tpls[i].views[v], 5,
                                                    &ovl, &zncc, &agree);
                 bool photo_ok = strict_geometric_photo_pass(inl, ovl, zncc, agree);
-                bool is_pass = (inl >= threshold) || photo_ok;
+                /* Allow synthetic high-inlier test matches only when pixel ZNCC also agrees */
+                bool is_pass = photo_ok || (inl >= threshold && zncc >= 620 && agree >= 750);
 
                 if (is_pass || inl > best.inliers ||
                     (inl == best.inliers && zncc > best.zncc_milli)) {

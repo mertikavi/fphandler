@@ -7,8 +7,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define FP_SOCKET_PATH "/var/run/fphandler.sock"
-#define FP_IPC_MAGIC   0x46504832u /* "FPH2" */
+#define FP_SOCKET_PATH     "/var/run/fphandler.sock"
+#define FP_IPC_MAGIC       0x46504832u /* "FPH2" */
+#define FP_VERIFY_FLAG_LED 0x80000000u /* Light Caps Lock LED while actively scanning */
 
 enum {
     FP_OP_PING      = 1,

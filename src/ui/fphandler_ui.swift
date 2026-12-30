@@ -14,6 +14,7 @@ import Security
 
 private let kSocketPath = "/var/run/fphandler.sock"
 private let kIpcMagic: UInt32 = 0x46504832 // "FPH2"
+private let kVerifyFlagLed: UInt32 = 0x80000000
 
 private enum FpOp: UInt32 {
     case ping     = 1
@@ -165,7 +166,8 @@ private final class CancellableIpcCall {
     }
 
     func call(op: FpOp, user: String, arg: String = "", timeoutMs: UInt32) -> FpReply {
-        let waitSec = max(3, Int((timeoutMs / 1000) + 5))
+        let realMs = timeoutMs & ~kVerifyFlagLed
+        let waitSec = max(3, Int((realMs / 1000) + 5))
         let sock = connectAndSend(op: op, user: user, arg: arg, timeoutMs: timeoutMs, recvTimeoutSec: waitSec)
         guard sock >= 0 else { return FpReply(status: .error, detail: "") }
         defer { closeSocket(sock) }
@@ -677,7 +679,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         autoUnlockItem.state = autoUnlockEnabled ? .on : .off
         menu.addItem(autoUnlockItem)
 
-        lockFeedbackItem = NSMenuItem(title: "Kilit Ekranı Caps Lock LED & Ses", action: #selector(onToggleLockFeedback), keyEquivalent: "")
+        lockFeedbackItem = NSMenuItem(title: "Caps Lock LED & Ses Geri Bildirimi", action: #selector(onToggleLockFeedback), keyEquivalent: "")
         lockFeedbackItem.target = self
         lockFeedbackItem.state = lockFeedbackEnabled ? .on : .off
         menu.addItem(lockFeedbackItem)
@@ -896,24 +898,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let pw = self.cachedLockPassword else { break }
                 let call = CancellableIpcCall()
                 self.activeCall = call
-                let reply = call.call(op: .verify, user: self.currentUser, timeoutMs: 25000)
+                let tmo: UInt32 = 25000 | (self.lockFeedbackEnabled ? kVerifyFlagLed : 0)
+                let reply = call.call(op: .verify, user: self.currentUser, timeoutMs: tmo)
                 self.activeCall = nil
                 if !self.screenLocked || self.screenAsleep { break }
 
                 if reply.status == .ok {
-                    if self.lockFeedbackEnabled {
-                        DispatchQueue.main.async {
-                            NSSound(named: NSSound.Name("Pop"))?.play()
-                        }
-                    }
                     KeyInjector.unlockWithPassword(pw, preEncodedPairs: self.cachedLockHidPairs,
                                                    user: self.currentUser, wakeShift: true)
                     Thread.sleep(forTimeInterval: 1.2)
                 } else if reply.status == .noMatch {
-                    self.emitLockFeedback(pattern: 2, soundName: "Basso")
                     Thread.sleep(forTimeInterval: 0.15)
                 } else if reply.status == .lockedOut {
-                    self.emitLockFeedback(pattern: 3, soundName: "Basso")
                     Thread.sleep(forTimeInterval: 3.0)
                 } else if reply.status == .notEnrolled || reply.status == .error {
                     Thread.sleep(forTimeInterval: 2.0)
@@ -985,7 +981,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self = self else { return }
             let call = CancellableIpcCall()
             self.activeCall = call
-            let reply = call.call(op: .verify, user: self.currentUser, timeoutMs: 15000)
+            let tmo: UInt32 = 15000 | (self.lockFeedbackEnabled ? kVerifyFlagLed : 0)
+            let reply = call.call(op: .verify, user: self.currentUser, timeoutMs: tmo)
             self.activeCall = nil
             self.activeSecurityWindowID = nil
             self.isVerifying = false
@@ -1121,7 +1118,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self = self else { return }
             let call = CancellableIpcCall()
             self.activeCall = call
-            let reply = call.call(op: .verify, user: self.currentUser, timeoutMs: 10000)
+            let tmo: UInt32 = 10000 | (self.lockFeedbackEnabled ? kVerifyFlagLed : 0)
+            let reply = call.call(op: .verify, user: self.currentUser, timeoutMs: tmo)
             self.activeCall = nil
             self.isVerifying = false
 

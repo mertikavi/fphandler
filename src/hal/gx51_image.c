@@ -154,8 +154,8 @@ void gx51_image_normalize(const uint16_t raw[GX51_IMG_PIXELS],
         return;
     }
 
-    /* Local contrast normalization (11x11 window) with a high noise floor:
-     * untouched sensor border stays flat gray instead of amplifying sensor FPN. */
+    /* Local contrast normalization (11x11 window) with FPN-safe floor:
+     * keeps untouched borders flat gray while preserving real ridges. */
     double min_std = gstd * 0.65;
     if (min_std < 22.0) min_std = 22.0;
 
