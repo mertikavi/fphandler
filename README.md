@@ -1,6 +1,12 @@
-# fphandler
+<p align="center">
+  <img src="assets/logo.png" alt="fphandler logo" width="128" height="128" />
+</p>
 
-A complete, modular fingerprint authentication stack for Hackintosh laptops with a Goodix SPI fingerprint sensor (`GXFP51A0`).
+<h1 align="center">fphandler</h1>
+
+<p align="center">
+  A complete, modular fingerprint authentication stack for Hackintosh laptops with a Goodix SPI fingerprint sensor (<code>GXFP51A0</code>).
+</p>
 
 It brings a Touch ID-like experience to macOS without Apple T2 / Secure Enclave hardware:
 
