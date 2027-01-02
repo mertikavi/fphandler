@@ -7,21 +7,47 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define FP_SOCKET_PATH     "/var/run/fphandler.sock"
-#define FP_IPC_MAGIC       0x46504832u /* "FPH2" */
-#define FP_VERIFY_FLAG_LED 0x80000000u /* Light Caps Lock LED while actively scanning */
+#define FP_SOCKET_PATH         "/var/run/fphandler.sock"
+#define FP_IPC_MAGIC           0x46504832u /* "FPH2" */
+#define FP_VERIFY_FLAG_LED     0x80000000u /* Light Caps Lock LED + sound feedback */
+#define FP_VERIFY_FLAG_HUD     0x40000000u /* Broadcast Touch ID Glass HUD events */
+#define FP_VERIFY_CTX_SHIFT    24u
+#define FP_VERIFY_CTX_MASK     0x0F000000u
+#define FP_VERIFY_TIMEOUT_MASK 0x00FFFFFFu
+#define FP_VERIFY_CTX(c)       (((uint32_t)(c) & 0x0Fu) << FP_VERIFY_CTX_SHIFT)
+
+#define FP_HUD_NOTIFY_NAME     "com.fphandler.hud"
 
 enum {
-    FP_OP_PING      = 1,
-    FP_OP_VERIFY    = 2,
-    FP_OP_STATUS    = 3,
-    FP_OP_LIST      = 4,
-    FP_OP_DELETE    = 5,
-    FP_OP_ENROLL    = 6,
-    FP_OP_HID_TYPE  = 7,
-    FP_OP_HID_BLINK = 8,
-    FP_OP_PREWARM   = 9,
-    FP_OP_RELEASE   = 10,
+    FP_HUD_CTX_GENERIC   = 0,
+    FP_HUD_CTX_SUDO      = 1,
+    FP_HUD_CTX_ADMIN     = 2,
+    FP_HUD_CTX_QUICKFILL = 3,
+    FP_HUD_CTX_TEST      = 4,
+    FP_HUD_CTX_LOCK      = 5,
+};
+
+enum {
+    FP_HUD_EV_DISMISS = 0,
+    FP_HUD_EV_WAITING = 1,
+    FP_HUD_EV_READING = 2,
+    FP_HUD_EV_MATCH   = 3,
+    FP_HUD_EV_NOMATCH = 4,
+    FP_HUD_EV_LOCKED  = 5,
+};
+
+enum {
+    FP_OP_PING        = 1,
+    FP_OP_VERIFY      = 2,
+    FP_OP_STATUS      = 3,
+    FP_OP_LIST        = 4,
+    FP_OP_DELETE      = 5,
+    FP_OP_ENROLL      = 6,
+    FP_OP_HID_TYPE    = 7,
+    FP_OP_HID_BLINK   = 8,
+    FP_OP_PREWARM     = 9,
+    FP_OP_RELEASE     = 10,
+    FP_OP_CHECK_TOKEN = 11, /* Root-only: consume recent biometric match token */
 };
 
 typedef enum {

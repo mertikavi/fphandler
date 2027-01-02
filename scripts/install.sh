@@ -97,7 +97,10 @@ if [[ $ENABLE_UI -eq 1 ]]; then
     rm -rf "$APP_DST"
     cp -R "$APP_SRC" "$APP_DST"
     chown -R root:wheel "$APP_DST"
-    codesign --force --sign - --identifier com.fphandler.ui "$APP_DST" >/dev/null 2>&1 || true
+    # Preserve persistent local code-signing identity if already validly signed
+    if ! codesign --verify --deep --strict "$APP_DST" >/dev/null 2>&1; then
+        codesign --force --sign - --identifier com.fphandler.ui "$APP_DST" >/dev/null 2>&1 || true
+    fi
 
     if [[ -n "$TARGET_USER" ]]; then
         mkdir -p "$AGENT_DIR"

@@ -24,6 +24,11 @@ remove_pam_line() {
     fi
 }
 
+# Restore stock Apple 'authenticate' authorizationdb rule if FphandlerAuth was enabled
+if [[ -d /Library/Security/SecurityAgentPlugins/FphandlerAuth.bundle ]]; then
+    python3 "$(cd "$(dirname "$0")" && pwd)/install_authplugin.py" --rollback || true
+fi
+
 # Remove PAM entries first so sudo/screensaver never reference a missing module.
 remove_pam_line /etc/pam.d/sudo_local 1
 remove_pam_line /etc/pam.d/screensaver 0

@@ -16,10 +16,11 @@ typedef struct {
     int (*capture_if_present)(void *s, uint8_t gray[GX51_IMG_PIXELS]);
     void (*wait_lift)(void *s, uint32_t timeout_ms);
     void (*close)(void *s);
-    bool (*hid_type)(const uint8_t *pairs, size_t key_count, bool wake_shift);
+    bool (*hid_type)(const uint8_t *pairs, size_t key_count, bool wake_shift, bool press_enter);
     bool (*hid_blink)(uint32_t pattern);
     void (*set_touch_led)(void *s, bool enable);
     void (*clear_touch_led)(int result_code); /* 0=cancel/timeout, 1=match, 2=no_match, 3=locked */
+    void (*hud_event)(uint32_t event, uint32_t ctx);
 } fp_sensor_ops_t;
 
 typedef struct {

@@ -37,6 +37,9 @@ static struct {
     uint64_t locked_until;
     uint64_t verified_until;
     uid_t verified_uid;
+    int hid_chunks_used;
+    char verified_user[64];
+    char verified_finger[64];
     void *warm_session;
     uint64_t warm_last_used;
     uint64_t prewarm_at_ms;
@@ -103,6 +106,11 @@ static bool get_peer_uid(int fd, uid_t *uid_out) {
     return true;
 }
 
+static bool is_security_agent_uid(uid_t uid) {
+    struct passwd *sa = getpwnam("_securityagent");
+    return sa && sa->pw_uid == uid;
+}
+
 static bool peer_may_act_for(int fd, const char *user) {
     uid_t uid = 0;
     if (!get_peer_uid(fd, &uid)) return false;
@@ -111,13 +119,28 @@ static bool peer_may_act_for(int fd, const char *user) {
     return pw && pw->pw_uid == uid;
 }
 
+/* Status & Verify may also be called by Apple's SecurityAgent (_securityagent)
+ * when our native AuthorizationPlugin (FphandlerAuth.bundle) runs inside it. */
+static bool peer_may_verify_for(int fd, const char *user) {
+    uid_t uid = 0;
+    if (!get_peer_uid(fd, &uid)) return false;
+    if (uid == 0 || is_security_agent_uid(uid)) return true;
+    struct passwd *pw = getpwnam(user);
+    return pw && pw->pw_uid == uid;
+}
+
 static fp_status_t verify(const fp_server_config_t *cfg, const char *user,
                           uint32_t raw_timeout_ms, volatile bool *cancel, char finger[64]) {
     bool use_led = (raw_timeout_ms & FP_VERIFY_FLAG_LED) != 0;
-    uint32_t timeout_ms = raw_timeout_ms & ~FP_VERIFY_FLAG_LED;
+    bool use_hud = (raw_timeout_ms & FP_VERIFY_FLAG_HUD) != 0;
+    uint32_t hud_ctx = (raw_timeout_ms & FP_VERIFY_CTX_MASK) >> FP_VERIFY_CTX_SHIFT;
+    uint32_t timeout_ms = raw_timeout_ms & FP_VERIFY_TIMEOUT_MASK;
     uint64_t start = fp_now_ms();
     uint64_t deadline = start + (timeout_ms > MAX_TIMEOUT_MS ? MAX_TIMEOUT_MS : timeout_ms);
-    if (start < g_guard.locked_until) return FP_LOCKED_OUT;
+    if (start < g_guard.locked_until) {
+        if (use_hud && cfg->sensor.hud_event) cfg->sensor.hud_event(FP_HUD_EV_LOCKED, hud_ctx);
+        return FP_LOCKED_OUT;
+    }
 
     char names[1][64];
     if (fp_store_list(cfg->store_dir, user, names, 1) == 0) return FP_NOT_ENROLLED;
@@ -129,6 +152,7 @@ static fp_status_t verify(const fp_server_config_t *cfg, const char *user,
         return FP_ERROR;
     }
 
+    if (use_hud && cfg->sensor.hud_event) cfg->sensor.hud_event(FP_HUD_EV_WAITING, hud_ctx);
     if (cfg->sensor.set_touch_led) cfg->sensor.set_touch_led(s, use_led);
 
     fp_status_t st = FP_NO_MATCH;
@@ -272,6 +296,13 @@ static fp_status_t verify(const fp_server_config_t *cfg, const char *user,
             break;
         }
         if (attempt + 1 < TRIES_PER_CALL) cfg->sensor.wait_lift(s, 2000);
+    }
+    if (use_hud && cfg->sensor.hud_event) {
+        uint32_t ev = FP_HUD_EV_DISMISS;
+        if (st == FP_OK) ev = FP_HUD_EV_MATCH;
+        else if (st == FP_NO_MATCH) ev = FP_HUD_EV_NOMATCH;
+        else if (st == FP_LOCKED_OUT) ev = FP_HUD_EV_LOCKED;
+        cfg->sensor.hud_event(ev, hud_ctx);
     }
     if (cfg->sensor.set_touch_led && g_guard.warm_session) {
         cfg->sensor.set_touch_led(g_guard.warm_session, false);
@@ -427,7 +458,7 @@ static void serve_client(const fp_server_config_t *cfg, int fd) {
     if (req.op == FP_OP_PING) {
         resp.status = FP_OK;
     } else if (req.op == FP_OP_STATUS) {
-        if (!peer_may_act_for(fd, req.user)) {
+        if (!peer_may_verify_for(fd, req.user)) {
             resp.status = FP_DENIED;
         } else if (fp_now_ms() < g_guard.locked_until) {
             resp.status = FP_LOCKED_OUT;
@@ -505,25 +536,53 @@ static void serve_client(const fp_server_config_t *cfg, int fd) {
         uid_t peer_uid = (uid_t)-1;
         uint32_t count = req.timeout_ms & 0xFFu;
         bool wake_shift = (req.timeout_ms & 0x100u) != 0;
+        bool more_chunks = (req.timeout_ms & 0x200u) != 0;
         if (!peer_may_act_for(fd, req.user) || !get_peer_uid(fd, &peer_uid) ||
             fp_now_ms() > g_guard.verified_until ||
             (peer_uid != 0 && peer_uid != g_guard.verified_uid)) {
             resp.status = FP_DENIED;
         } else if (count == 0 || count > 64u || !cfg->sensor.hid_type) {
             g_guard.verified_until = 0;
+            g_guard.hid_chunks_used = 0;
             resp.status = FP_ERROR;
         } else {
-            /* Consume one-shot biometric token immediately */
-            g_guard.verified_until = 0;
-            bool ok = cfg->sensor.hid_type((const uint8_t *)req.arg, count, wake_shift);
-            fprintf(stderr, "fphandlerd: hid_type user=%s keys=%u wake=%d -> %s\n",
-                    req.user, count, (int)wake_shift, ok ? "OK" : "ERR");
+            /* Allow up to 4 chunks (256 chars) for long master passwords within the 5s token window */
+            bool press_enter = true;
+            if (more_chunks && g_guard.hid_chunks_used < 3) {
+                g_guard.hid_chunks_used++;
+                press_enter = false;
+            } else {
+                g_guard.verified_until = 0;
+                g_guard.hid_chunks_used = 0;
+            }
+            bool ok = cfg->sensor.hid_type((const uint8_t *)req.arg, count, wake_shift, press_enter);
+            if (!ok) {
+                g_guard.verified_until = 0;
+                g_guard.hid_chunks_used = 0;
+            }
+            fprintf(stderr, "fphandlerd: hid_type user=%s keys=%u wake=%d enter=%d -> %s\n",
+                    req.user, count, (int)wake_shift, (int)press_enter, ok ? "OK" : "ERR");
             fflush(stderr);
             resp.status = ok ? FP_OK : FP_ERROR;
         }
         OPENSSL_cleanse(req.arg, sizeof(req.arg));
+    } else if (req.op == FP_OP_CHECK_TOKEN) {
+        uid_t peer_uid = (uid_t)-1;
+        if (!get_peer_uid(fd, &peer_uid) || peer_uid != 0) {
+            resp.status = FP_DENIED;
+        } else if (fp_now_ms() <= g_guard.verified_until &&
+                   g_guard.verified_user[0] != '\0' &&
+                   strcmp(g_guard.verified_user, req.user) == 0) {
+            g_guard.verified_until = 0;
+            g_guard.verified_user[0] = '\0';
+            strlcpy(resp.finger, g_guard.verified_finger, sizeof(resp.finger));
+            g_guard.verified_finger[0] = '\0';
+            resp.status = FP_OK;
+        } else {
+            resp.status = FP_NO_MATCH;
+        }
     } else if (req.op == FP_OP_VERIFY) {
-        if (!peer_may_act_for(fd, req.user)) {
+        if (!peer_may_verify_for(fd, req.user)) {
             resp.status = FP_DENIED;
         } else {
             watcher_t w = { .fd = fd, .stop = cfg->stop };
@@ -538,6 +597,9 @@ static void serve_client(const fp_server_config_t *cfg, int fd) {
                 if (get_peer_uid(fd, &peer_uid)) {
                     g_guard.verified_uid = peer_uid;
                     g_guard.verified_until = fp_now_ms() + HID_TOKEN_VALID_MS;
+                    g_guard.hid_chunks_used = 0;
+                    strlcpy(g_guard.verified_user, req.user, sizeof(g_guard.verified_user));
+                    strlcpy(g_guard.verified_finger, resp.finger, sizeof(g_guard.verified_finger));
                 }
             }
         }

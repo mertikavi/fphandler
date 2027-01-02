@@ -64,7 +64,7 @@ fp_status_t fp_client_call_arg(const char *socket_path, uint32_t op, const char 
 
     fp_status_t st = FP_ERROR;
     fp_response_t resp;
-    uint32_t real_timeout = timeout_ms & ~FP_VERIFY_FLAG_LED;
+    uint32_t real_timeout = timeout_ms & FP_VERIFY_TIMEOUT_MASK;
     /* The daemon enforces timeout_ms; the margin only covers a hung daemon. */
     if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0 &&
         fp_write_full(fd, &req, sizeof(req)) &&

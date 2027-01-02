@@ -111,9 +111,10 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
         }
     }
 
-    fp_status_t st = fp_client_call(FP_SOCKET_PATH, FP_OP_VERIFY, user,
-                                    VERIFY_TIMEOUT_MS | FP_VERIFY_FLAG_LED,
-                                    &g_interrupted, NULL);
+    fp_status_t st = fp_client_call(
+        FP_SOCKET_PATH, FP_OP_VERIFY, user,
+        VERIFY_TIMEOUT_MS | FP_VERIFY_FLAG_LED | FP_VERIFY_FLAG_HUD | FP_VERIFY_CTX(FP_HUD_CTX_SUDO),
+        &g_interrupted, NULL);
 
     if (have_tw) {
         tw.done = true;

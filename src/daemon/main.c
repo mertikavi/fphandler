@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* fphandlerd: root LaunchDaemon that verifies fingerprints for local clients.
  * A sensor session is opened per request, so nothing goes stale across sleep. */
+#include <notify.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -41,7 +42,7 @@ static void sensor_close(void *s) {
     gx51_session_close(s);
 }
 
-static bool sensor_hid_type(const uint8_t *pairs, size_t key_count, bool wake_shift) {
+static bool sensor_hid_type(const uint8_t *pairs, size_t key_count, bool wake_shift, bool press_enter) {
     fp_spi_handle_t *h = fp_spi_open();
     if (!h) return false;
     bool ok = true;
@@ -62,7 +63,7 @@ static bool sensor_hid_type(const uint8_t *pairs, size_t key_count, bool wake_sh
         }
         usleep(5000);
     }
-    if (ok) {
+    if (ok && press_enter) {
         usleep(12000);
         /* Press Return (HID usage 0x28) */
         if (fp_spi_send_hid_key(h, 0x00u, 0x28u) != 0) ok = false;
@@ -81,8 +82,30 @@ static bool sensor_hid_blink(uint32_t pattern) {
     return fp_hid_blink_caps(2, 85u, 65u);
 }
 
+static bool g_touch_led_enabled = false;
 static bool g_touch_led_active = false;
 static bool g_touch_led_prev_caps = false;
+static int g_hud_notify_token = -1;
+static bool g_hud_active = false;
+static uint32_t g_hud_ctx = FP_HUD_CTX_GENERIC;
+
+static void hud_post(uint32_t event, uint32_t ctx) {
+    if (g_hud_notify_token < 0) {
+        if (notify_register_check(FP_HUD_NOTIFY_NAME, &g_hud_notify_token) != NOTIFY_STATUS_OK) {
+            g_hud_notify_token = -1;
+            return;
+        }
+    }
+    uint64_t state = ((uint64_t)(ctx & 0xFFu) << 8) | (uint64_t)(event & 0xFFu);
+    (void)notify_set_state(g_hud_notify_token, state);
+    (void)notify_post(FP_HUD_NOTIFY_NAME);
+}
+
+static void sensor_hud_event(uint32_t event, uint32_t ctx) {
+    g_hud_ctx = ctx;
+    g_hud_active = (event == FP_HUD_EV_WAITING || event == FP_HUD_EV_READING);
+    hud_post(event, ctx);
+}
 
 static void play_sound_async(const char *path, const char *volume) {
     char *argv[] = { "/usr/bin/afplay", "-v", (char *)volume, (char *)path, NULL };
@@ -92,7 +115,10 @@ static void play_sound_async(const char *path, const char *volume) {
 
 static void on_finger_touch_led(void *ctx) {
     (void)ctx;
-    if (!g_touch_led_active) {
+    if (g_hud_active) {
+        hud_post(FP_HUD_EV_READING, g_hud_ctx);
+    }
+    if (g_touch_led_enabled && !g_touch_led_active) {
         /* Instant tactile feedback: light Caps Lock LED + crisp soft touch click */
         play_sound_async("/System/Library/Sounds/Tink.aiff", "0.55");
         bool prev = false;
@@ -105,7 +131,9 @@ static void on_finger_touch_led(void *ctx) {
 }
 
 static void sensor_set_touch_led(void *s, bool enable) {
-    gx51_session_set_touch_callback(s, enable ? on_finger_touch_led : NULL, NULL);
+    g_touch_led_enabled = enable;
+    bool need_cb = enable || g_hud_active;
+    gx51_session_set_touch_callback(s, need_cb ? on_finger_touch_led : NULL, NULL);
 }
 
 static void sensor_clear_touch_led(int result_code) {
@@ -143,7 +171,8 @@ int main(void) {
         .sensor = { sensor_open, sensor_capture, sensor_capture_if_present,
                     sensor_wait_lift, sensor_close,
                     sensor_hid_type, sensor_hid_blink,
-                    sensor_set_touch_led, sensor_clear_touch_led },
+                    sensor_set_touch_led, sensor_clear_touch_led,
+                    sensor_hud_event },
         .stop = &g_stop,
         .auto_prewarm = true,
     };

@@ -75,7 +75,7 @@ int main(void) {
     assert(fp_client_call(sock, FP_OP_VERIFY, me, 10000, NULL, NULL) == FP_ERROR);
     assert(fp_now_ms() - t0 < 500);
 
-    fp_server_config_t cfg = { sock, dir, { s_open, s_capture, NULL, s_lift, s_close, NULL, NULL, NULL, NULL }, &g_stop, false };
+    fp_server_config_t cfg = { sock, dir, { s_open, s_capture, NULL, s_lift, s_close, NULL, NULL, NULL, NULL, NULL }, &g_stop, false };
     pthread_t t;
     assert(pthread_create(&t, NULL, run, &cfg) == 0);
     for (int i = 0; i < 100 && fp_client_call(sock, FP_OP_PING, "", 500, NULL, NULL) != FP_OK; i++)
